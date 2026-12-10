@@ -1,0 +1,30 @@
+{
+  "name": "opencode-graph",
+  "version": "0.3.0",
+  "description": "MCP server + local web UI for per-project planning graphs (.opencode/graph.json)",
+  "type": "module",
+  "main": "dist/server/mcp.js",
+  "bin": {
+    "opencode-graph": "dist/server/mcp.js"
+  },
+  "scripts": {
+    "build": "tsc && node scripts/copy-public.mjs",
+    "test": "npm run build && node dist/scripts/workflow-test.js && node dist/scripts/mcp-test.js && node dist/scripts/roundtrip.js && node dist/scripts/render-test.js && node dist/scripts/web-test.js",
+    "roundtrip": "node dist/scripts/roundtrip.js",
+    "mcp": "node dist/server/mcp.js",
+    "web": "node dist/web/server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.4.0",
+    "express": "^5.3.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^24",
+    "typescript": "^7.0.2"
+  }
+}

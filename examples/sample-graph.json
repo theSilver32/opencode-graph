@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "meta": {
+    "project": "demo-app",
+    "createdAt": "2026-11-22T10:00:00.000Z",
+    "updatedAt": "2026-11-22T12:30:00.000Z"
+  },
+  "planning": {
+    "purpose": "Add a reporting endpoint to the demo-app API",
+    "approach": "Core before the HTTP layer; one endpoint per step",
+    "decisions": [
+      { "id": "d1", "text": "Use Express 5", "rationale": "already used in the project" }
+    ],
+    "mcpServers": [{ "name": "context7", "why": "Express docs" }],
+    "confirmedBy": "user",
+    "confirmedAt": "2026-11-22T10:05:00.000Z"
+  },
+  "steps": [
+    {
+      "id": "s1",
+      "title": "Data schema for the report",
+      "status": "done",
+      "gate": { "confirmedBy": "user", "confirmedAt": "2026-11-22T11:00:00.000Z" },
+      "notes": {
+        "what": "Defined the Report and Summary types",
+        "why": "basis for the endpoint",
+        "complications": ""
+      },
+      "createdAt": "2026-11-22T10:10:00.000Z",
+      "updatedAt": "2026-11-22T11:00:00.000Z"
+    },
+    {
+      "id": "s2",
+      "title": "GET /api/report endpoint",
+      "status": "proposed",
+      "gate": { "confirmedBy": null, "confirmedAt": null },
+      "notes": {
+        "what": "Implemented the endpoint with pagination",
+        "why": "main requirement",
+        "complications": ""
+      },
+      "createdAt": "2026-11-22T11:05:00.000Z",
+      "updatedAt": "2026-11-22T12:30:00.000Z"
+    },
+    {
+      "id": "s3",
+      "title": "Integration tests",
+      "status": "pending",
+      "gate": { "confirmedBy": null, "confirmedAt": null },
+      "notes": { "what": "", "why": "", "complications": "" },
+      "createdAt": "2026-11-22T11:05:00.000Z",
+      "updatedAt": "2026-11-22T11:05:00.000Z"
+    }
+  ],
+  "done": null,
+  "archive": [
+    { "task": "project-setup", "summary": "Scaffold + CI configured", "at": "2026-11-20T09:00:00.000Z" }
+  ]
+}
