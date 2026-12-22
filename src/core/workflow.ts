@@ -158,6 +158,12 @@ function assertIntegrity(g: Graph): void {
       const pi = g.steps.findIndex((p) => p.id === s.parent);
       if (pi < 0) throw new WorkflowError(`Substep ${s.id} references a missing parent: ${s.parent}.`);
       if (pi > i) throw new WorkflowError(`Substep ${s.id}: its parent ${s.parent} must come before it in the list.`);
+      const parent = g.steps[pi];
+      if (s.status === "active" && parent.status !== "active") {
+        throw new WorkflowError(
+          `Integrity violation: substep ${s.id} is active while its parent ${parent.id} is "${parent.status}". Parents and active substeps must stay in sync.`,
+        );
+      }
     }
   });
   // "One at a time" per branch: at most one active step per parent
@@ -302,6 +308,8 @@ function normalizeSkills(skills: string[]): string[] {
 }
 
 function addStepRaw(g: Graph, title: string, parentId: string | undefined, skills: string[]): Step {
+  const cleanTitle = title.trim();
+  if (cleanTitle === "") throw new WorkflowError("A step title cannot be empty.");
   if (parentId !== undefined) {
     const p = g.steps.find((s) => s.id === parentId);
     if (!p) {
@@ -318,7 +326,7 @@ function addStepRaw(g: Graph, title: string, parentId: string | undefined, skill
   const step: Step = {
     id: parentId !== undefined ? childStepId(g, parentId) : nextStepId(g),
     ...(parentId !== undefined ? { parent: parentId } : {}),
-    title,
+    title: cleanTitle,
     status: "pending",
     gate: { confirmedBy: null, confirmedAt: null },
     notes: { what: "", why: "", complications: "" },
@@ -354,16 +362,14 @@ export function addSteps(
   assertNotClosed(g);
   checkPlanGate(g);
   if (items.length === 0) throw new WorkflowError("add_steps requires at least one step.");
-  const known = new Set(g.steps.map((s) => s.id));
   const prepared = items.map((it, i) => {
     if (it.title.trim() === "") throw new WorkflowError(`Step #${i + 1}: the title is empty.`);
-    if (it.parent !== undefined && !known.has(it.parent)) {
-      throw new WorkflowError(
-        `Step #${i + 1} ("${it.title}"): parent "${it.parent}" does not exist. Available ids: ${[...known].join(", ") || "(none)"}.`,
-      );
-    }
-    return { title: it.title, parent: it.parent, skills: normalizeSkills(it.skills ?? []) };
+    return { title: it.title.trim(), parent: it.parent, skills: normalizeSkills(it.skills ?? []) };
   });
+  // Validate the whole batch on a clone first: parents may reference steps
+  // created earlier in the same call, and nothing is mutated if any item fails.
+  const probe = structuredClone(g);
+  for (const it of prepared) addStepRaw(probe, it.title, it.parent, it.skills);
   const added: Step[] = [];
   for (const it of prepared) added.push(addStepRaw(g, it.title, it.parent, it.skills));
   autoAdvance(g);
@@ -373,7 +379,11 @@ export function addSteps(
 export function updateStep(g: Graph, id: string, patch: { title?: string; notes?: Partial<Notes>; skills?: string[] }): void {
   assertNotClosed(g);
   const step = findStep(g, id);
-  if (patch.title !== undefined) step.title = patch.title;
+  if (patch.title !== undefined) {
+    const cleanTitle = patch.title.trim();
+    if (cleanTitle === "") throw new WorkflowError("A step title cannot be empty.");
+    step.title = cleanTitle;
+  }
   if (patch.notes) step.notes = { ...step.notes, ...patch.notes };
   if (patch.skills !== undefined) step.skills = normalizeSkills(patch.skills);
   step.updatedAt = nowIso();
@@ -412,6 +422,14 @@ export function transition(g: Graph, id: string, to: StepStatus, notes?: Partial
     return;
   }
   if (to === "skipped") checkChildrenClosed(g, id);
+  if (to === "blocked") {
+    const activeChild = g.steps.find((s) => s.parent === id && s.status === "active");
+    if (activeChild) {
+      throw new WorkflowError(
+        `Step ${id} has an active substep (${activeChild.id}): complete or skip it before blocking ${id}.`,
+      );
+    }
+  }
   step.status = to;
   if (notes) step.notes = { ...step.notes, ...notes };
   step.updatedAt = nowIso();
@@ -454,8 +472,15 @@ export function setGateMode(g: Graph, target: "plan" | "all" | string[], mode: G
     throw new WorkflowError("set_gate_mode: target must be 'plan', 'all', or a non-empty list of step ids.");
   }
   for (const id of target) findStep(g, id);
-  const overrides = { ...(gm.overrides ?? {}) };
-  for (const id of target) overrides[id] = mode;
+  const overrides: Record<string, GateMode> = {};
+  for (const [id, value] of Object.entries(gm.overrides ?? {})) {
+    if (g.steps.some((s) => s.id === id)) overrides[id] = value;
+  }
+  const base = gm.steps ?? "auto";
+  for (const id of target) {
+    if (mode === base) delete overrides[id];
+    else overrides[id] = mode;
+  }
   gm.overrides = overrides;
 }
 
@@ -493,19 +518,24 @@ export function completeStep(g: Graph, id: string, notes: Partial<Notes>): void 
   autoAdvance(g);
 }
 
-/** Close the project: all steps must be done or skipped. */
+/** Close the project: the plan must be confirmed and all steps done or skipped. */
 export function closeProject(g: Graph, summary: string, verification: string): void {
   if (g.done) throw new WorkflowError("The project is already closed.");
+  checkPlanGate(g);
   const open = g.steps.filter((s) => s.status !== "done" && s.status !== "skipped");
   if (open.length > 0) {
     throw new WorkflowError(
       `Cannot close: open steps (${open.map((s) => `${s.id}=${s.status}`).join(", ")}).`,
     );
   }
-  g.done = { summary, verification, at: nowIso() };
+  const cleanSummary = summary.trim();
+  const cleanVerification = verification.trim();
+  if (cleanSummary === "") throw new WorkflowError("close_project: summary cannot be empty.");
+  if (cleanVerification === "") throw new WorkflowError("close_project: verification cannot be empty.");
+  g.done = { summary: cleanSummary, verification: cleanVerification, at: nowIso() };
   g.archive.push({
     task: g.meta.project,
-    summary: `${g.planning.purpose || "(no purpose)"} - ${summary}`,
+    summary: `${g.planning.purpose || "(no purpose)"} - ${cleanSummary}`,
     at: nowIso(),
   });
 }
@@ -529,6 +559,8 @@ export interface NextAction {
     | "unblock"
     | "close_project"
     | "closed";
+  /** Step the next action refers to, when there is one (used by the web UI). */
+  stepId?: string;
   message: string;
 }
 
@@ -576,8 +608,17 @@ export function nextAction(g: Graph): NextAction {
   if (work) {
     const openChildren = g.steps.filter((s) => s.parent === work.id && s.status !== "done" && s.status !== "skipped");
     if (openChildren.length > 0) {
+      const blockedChild = openChildren.find((s) => s.status === "blocked");
+      if (blockedChild) {
+        return {
+          action: "unblock",
+          stepId: blockedChild.id,
+          message: `Substep ${blockedChild.id} ("${blockedChild.title}") under ${work.id} is blocked: resolve the blocker, then ${blockedChild.startGate?.confirmedBy ? `update_step("${blockedChild.id}", status="active")` : `confirm_gate("${blockedChild.id}")`} (or save it with update_step(id, status="skipped")).`,
+        };
+      }
       return {
         action: "work",
+        stepId: work.id,
         message:
           `Work on step ${work.id} ("${work.title}") - open substeps: ${openChildren.map((s) => `${s.id}=${s.status}`).join(", ")}.${skillHint(work)} ` +
           `Handle substeps one at a time: confirm_gate(id) to start a pending one, complete_step(id, what, why, complications) to finish it.`,
@@ -585,6 +626,7 @@ export function nextAction(g: Graph): NextAction {
     }
     return {
       action: "work",
+      stepId: work.id,
       message: `Work on step ${work.id} ("${work.title}").${skillHint(work)} At the end call complete_step("${work.id}", what, why, complications).${completionHint(g, work)}`,
     };
   }
@@ -592,6 +634,7 @@ export function nextAction(g: Graph): NextAction {
   if (blocked) {
     return {
       action: "unblock",
+      stepId: blocked.id,
       message: `Step ${blocked.id} is blocked: resolve the blocker, then ${blocked.startGate?.confirmedBy ? `update_step("${blocked.id}", status="active")` : `confirm_gate("${blocked.id}")`} (or save it with update_step(id, status="skipped")).`,
     };
   }
@@ -599,6 +642,7 @@ export function nextAction(g: Graph): NextAction {
   if (nextTop) {
     return {
       action: "confirm_step",
+      stepId: nextTop.id,
       message: `Confirm/start step ${nextTop.id} ("${nextTop.title}") with confirm_gate("${nextTop.id}").${skillHint(nextTop)} Then work and close it with complete_step("${nextTop.id}", what, why, complications).`,
     };
   }
@@ -612,6 +656,7 @@ export function nextAction(g: Graph): NextAction {
   if (anyPending) {
     return {
       action: "confirm_step",
+      stepId: anyPending.id,
       message: `Confirm/start step ${anyPending.id} ("${anyPending.title}") with confirm_gate("${anyPending.id}").`,
     };
   }

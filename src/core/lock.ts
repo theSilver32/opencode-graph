@@ -1,5 +1,6 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 
 const LOCK_STALE_MS = 15_000;
 const LOCK_TIMEOUT_MS = 5_000;
@@ -16,6 +17,7 @@ function sleep(ms: number): Promise<void> {
  */
 export async function withFileLock<T>(targetPath: string, fn: () => Promise<T>): Promise<T> {
   const lockPath = `${targetPath}.lock`;
+  const token = randomUUID();
   await fs.mkdir(path.dirname(lockPath), { recursive: true });
   const start = Date.now();
   let handle: Awaited<ReturnType<typeof fs.open>> | null = null;
@@ -23,7 +25,7 @@ export async function withFileLock<T>(targetPath: string, fn: () => Promise<T>):
   while (true) {
     try {
       handle = await fs.open(lockPath, "wx");
-      await handle.writeFile(JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
+      await handle.writeFile(JSON.stringify({ pid: process.pid, token, at: new Date().toISOString() }));
       break;
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
@@ -49,6 +51,13 @@ export async function withFileLock<T>(targetPath: string, fn: () => Promise<T>):
     return await fn();
   } finally {
     await handle?.close().catch(() => {});
-    await fs.unlink(lockPath).catch(() => {});
+    // Only remove the lock if it is still ours: a stale-reclaim by another
+    // process may have replaced it with its own lock in the meantime.
+    try {
+      const current = JSON.parse(await fs.readFile(lockPath, "utf8")) as { token?: string };
+      if (current.token === token) await fs.unlink(lockPath).catch(() => {});
+    } catch {
+      // lock already gone or unreadable: nothing to release
+    }
   }
 }

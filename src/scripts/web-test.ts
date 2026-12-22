@@ -99,8 +99,19 @@ async function main(): Promise<void> {
     dupRefs.push(r);
   }
 
+  // unreadable/corrupt graph entry: must be visible as an error instead of silently skipped
+  const brokenDir = path.join(TMP_ROOT, "web-test-broken");
+  await fs.mkdir(path.join(brokenDir, ".opencode"), { recursive: true });
+  const brokenRef: ProjectRef = {
+    root: brokenDir,
+    project: path.basename(brokenDir),
+    graphPath: path.join(brokenDir, ".opencode", "graph.json"),
+  };
+  await fs.writeFile(brokenRef.graphPath, "{ broken json", "utf8");
+  await registerProject(brokenRef);
+
   const seedGraph = await readGraph(ref.graphPath);
-  ok(`seed projects created (${seedGraph.steps.length} steps in the main graph + 1 named graph + 2 duplicate-name projects)`);
+  ok(`seed projects created (${seedGraph.steps.length} steps in the main graph + 1 named graph + 2 duplicate-name projects + 1 broken graph)`);
 
   // --- Start the server ------------------------------------------------------------
   const proc = spawn(process.execPath, [SERVER_PATH], {
@@ -137,8 +148,21 @@ async function main(): Promise<void> {
     );
     await check(seedEntries.every((p: any) => p.path === PROJECT_DIR), "entries expose the project path for disambiguation", seedEntries.map((p: any) => p.path));
     await check(seedEntries.some((p: any) => p.graphId === "part-b"), "named graph entry");
+    const mainEntry = seedEntries.find((p: any) => p.graphId === "graph");
+    await check(
+      mainEntry?.steps === 3 && mainEntry?.done === 1 && mainEntry?.active === 2 && mainEntry?.pending === 0 && mainEntry?.skipped === 0 && mainEntry?.blocked === 0,
+      "/api/projects -> progress counts (done/active/pending/blocked/skipped)",
+      mainEntry,
+    );
+    await check(mainEntry?.nextAction?.action === "work" && mainEntry?.nextAction?.stepId === "s2a", "/api/projects -> nextAction summary with stepId", mainEntry?.nextAction);
     const dupEntries = (projectsBody.projects ?? []).filter((p: any) => p.project === "same-proj");
     await check(dupEntries.length === 2 && new Set(dupEntries.map((p: any) => p.path)).size === 2, "duplicate-name projects listed separately by path", dupEntries);
+    const brokenEntry = (projectsBody.projects ?? []).find((p: any) => p.project === "web-test-broken");
+    await check(brokenEntry?.status === "error" && typeof brokenEntry?.error === "string", "corrupt graph listed with status=error and message", brokenEntry);
+
+    const healthRes = await fetch(`${BASE}/api/health`);
+    const healthBody: any = await healthRes.json();
+    await check(healthRes.ok && healthBody.ok === true, "GET /api/health -> 200 {ok:true}");
 
     // --- /api/project/:name — selection -----------------------------------------
     const ambRes = await fetch(`${BASE}/api/project/${encodeURIComponent(ref.project)}`);
@@ -153,7 +177,21 @@ async function main(): Promise<void> {
     const s2a = (projBody.graph?.steps ?? []).find((s: any) => s.id === "s2a");
     await check(s2a?.parent === "s2", "substep exposed by the API with parent=s2", JSON.stringify(projBody.graph?.steps));
     await check(s2a?.startGate?.confirmedBy === "agent", "substep auto-started with an agent start gate", s2a?.startGate);
-    await check(projBody.nextAction?.action === "work" && String(projBody.nextAction?.message).includes("s2a"), `consistent nextAction (${projBody.nextAction?.action})`, projBody.nextAction);
+    await check(
+      projBody.nextAction?.action === "work" && projBody.nextAction?.stepId === "s2a" && String(projBody.nextAction?.message).includes("s2a"),
+      `consistent nextAction (${projBody.nextAction?.action}) with stepId`,
+      projBody.nextAction,
+    );
+    await check(projRes.headers.get("cache-control") === "no-cache", "project response is revalidated (Cache-Control: no-cache)", projRes.headers.get("cache-control"));
+    const etag = projRes.headers.get("etag");
+    await check(!!etag, "project response has an ETag", etag);
+    const revalidated = await fetch(`${BASE}/api/project/${encodeURIComponent(ref.project)}/${encodeURIComponent("graph")}`, {
+      headers: etag ? { "If-None-Match": etag } : {},
+    });
+    await check(revalidated.status === 304, "conditional request with If-None-Match -> 304", revalidated.status);
+
+    const brokenRes = await fetch(`${BASE}/api/project/${encodeURIComponent(brokenRef.project)}/${encodeURIComponent("graph")}`);
+    await check(brokenRes.status === 422, "corrupt graph direct request -> 422", brokenRes.status);
 
     const namedRes = await fetch(`${BASE}/api/project/${encodeURIComponent(ref.project)}/${encodeURIComponent("part-b")}`);
     await check(namedRes.status === 200, "GET /api/project/:name/part-b -> 200", namedRes.status);
@@ -228,6 +266,7 @@ async function main(): Promise<void> {
     await unregisterProject(ref.graphPath).catch(() => {});
     await unregisterProject(namedRef.graphPath).catch(() => {});
     await unregisterProject(singleRef.graphPath).catch(() => {});
+    await unregisterProject(brokenRef.graphPath).catch(() => {});
     for (const r of dupRefs) await unregisterProject(r.graphPath).catch(() => {});
     await fs.rm(TMP_ROOT, { recursive: true, force: true }).catch(() => {});
     if (serverErr.trim()) console.error("server stderr:", serverErr.slice(0, 2000));

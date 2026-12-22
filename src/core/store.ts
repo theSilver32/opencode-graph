@@ -399,17 +399,18 @@ export async function deleteGraphRef(ref: ProjectRef): Promise<void> {
   await unregisterProject(ref.graphPath);
 }
 
-/** Registered projects whose file still exists; dead entries are pruned from disk. */
+/**
+ * Registered projects whose file still exists; dead entries are pruned from disk.
+ * All registry reads happen under the registry lock so corrupt-file quarantine
+ * and pruning cannot race between concurrent processes.
+ */
 export async function listProjects(): Promise<RegistryEntry[]> {
-  const reg = await readRegistry();
-  const alive = await aliveProjects(reg.projects);
-  if (alive.length === reg.projects.length) return alive;
   return withFileLock(registryPath(), async () => {
-    const fresh = await readRegistry();
-    const freshAlive = await aliveProjects(fresh.projects);
-    if (freshAlive.length !== fresh.projects.length) {
-      await writeRegistry({ version: 1, projects: freshAlive });
+    const reg = await readRegistry();
+    const alive = await aliveProjects(reg.projects);
+    if (alive.length !== reg.projects.length) {
+      await writeRegistry({ version: 1, projects: alive });
     }
-    return freshAlive;
+    return alive;
   });
 }

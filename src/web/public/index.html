@@ -1,48 +1,141 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>opencode-graph</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header class="topbar">
-  <div class="brand"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="3"></circle><circle cx="6" cy="12" r="3"></circle><circle cx="18" cy="19" r="3"></circle><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line></svg>opencode-graph <span class="muted">read-only</span></div>
-  <div class="controls">
-    <label for="project-select">Project:</label>
-    <select id="project-select" title="Projects and graphs from the global registry"></select>
-    <button id="refresh-btn" class="btn-icon" title="Refresh now" aria-label="Refresh"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-6.41-14"></path></svg></button>
-    <span id="last-updated" class="muted small"></span>
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"></circle><circle cx="6" cy="12" r="3"></circle><circle cx="18" cy="19" r="3"></circle><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line></svg>
+    </span>
+    <span class="brand-name">opencode-graph</span>
+    <span class="pill pill-muted">read-only</span>
+  </div>
+  <div class="topbar-center">
+    <label for="project-select" class="sr-only">Project</label>
+    <div class="select-shell">
+      <svg class="select-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+      <select id="project-select" title="Projects and graphs from the global registry"></select>
+    </div>
+    <button id="refresh-btn" class="btn-icon" title="Refresh now" aria-label="Refresh now">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-6.41-14"></path></svg>
+    </button>
+  </div>
+  <div class="topbar-right">
+    <span id="last-updated" class="meta-text" title="Graph last updated"></span>
+    <span id="live-dot" class="live-dot" title="Polling for updates"></span>
+    <button id="theme-btn" class="btn-icon" title="Switch theme" aria-label="Switch theme"></button>
+    <button id="sidebar-toggle" class="btn-icon sidebar-toggle" title="Toggle step outline" aria-label="Toggle step outline" aria-expanded="false">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
+    </button>
   </div>
 </header>
 
-<main id="main">
-  <div id="conn-error" class="na-banner na-error" hidden></div>
-  <div id="empty-state" class="empty">No project in the global registry (<code>$XDG_CONFIG_HOME/opencode-graphs/index.json</code>, default <code>~/.config</code>).<br>Create a graph with the MCP tool <code>init_project</code> and reload.</div>
+<div id="conn-error" class="toast-error" hidden role="alert"></div>
 
-  <section id="project-view" hidden>
-    <div id="diagram-canvas">
-      <div id="diagram-world">
-        <svg id="diagram-edges" aria-hidden="true"></svg>
+<main id="main">
+  <div id="empty-state" class="empty-state" hidden>
+    <div class="empty-card">
+      <div class="empty-icon" aria-hidden="true">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"></circle><circle cx="6" cy="12" r="3"></circle><circle cx="18" cy="19" r="3"></circle><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line></svg>
       </div>
-      <div class="canvas-toolbar">
-        <div class="group left">
-          <a id="export-btn" class="btn" href="#" download><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>Export planning.md</a>
-          <button id="md-btn" class="btn" title="Open the rendered planning.md (identical to the export)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>planning.md</button>
-        </div>
-        <div class="group right">
-          <span class="muted small">Drag to pan · wheel to zoom · click a node for details</span>
-          <span class="sep"></span>
-          <button id="zoom-out" class="btn-icon" title="Zoom out" aria-label="Zoom out"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg></button>
-          <button id="zoom-in" class="btn-icon" title="Zoom in" aria-label="Zoom in"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="11" y1="8" x2="11" y2="14"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg></button>
-          <button id="zoom-reset" class="btn-icon" title="Reset the view (100%)" aria-label="Reset the view"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3"></path><path d="M21 8V5a2 2 0 0 0-2-2h-3"></path><path d="M3 16v3a2 2 0 0 0 2 2h3"></path><path d="M16 21h3a2 2 0 0 0 2-2v-3"></path></svg></button>
-          <span id="zoom-level" class="muted small">100%</span>
-        </div>
-      </div>
-      <div id="next-action-banner" class="na-banner" hidden></div>
+      <h2 id="empty-title">No graphs registered yet</h2>
+      <p id="empty-text">Create a planning graph with the MCP tool <code>init_project</code>, then refresh. Project paths live in the global registry at <code>$XDG_CONFIG_HOME/opencode-graphs/index.json</code> (default <code>~/.config</code>).</p>
     </div>
-    <aside id="md-drawer" class="md-drawer" hidden></aside>
+  </div>
+
+  <section id="project-view" class="workspace" hidden>
+    <aside id="sidebar" class="sidebar" aria-label="Project summary and steps">
+      <section class="panel summary-panel">
+        <div class="summary-top">
+          <div class="summary-title-wrap">
+            <h2 id="sum-project" class="summary-title"></h2>
+            <div id="sum-path" class="summary-path mono" title=""></div>
+          </div>
+          <span id="sum-status" class="pill"></span>
+        </div>
+        <div class="progress-line">
+          <div id="sum-progress" class="progress-track" role="img" aria-label="Step progress"></div>
+          <span id="sum-progress-label" class="progress-label"></span>
+        </div>
+        <div id="sum-counts" class="count-chips"></div>
+        <div id="sum-gates" class="gate-chips"></div>
+        <p id="sum-purpose" class="summary-purpose"></p>
+        <button id="root-details-btn" class="link-btn" type="button">Project details</button>
+      </section>
+
+      <section class="panel outline-panel">
+        <div class="panel-head">
+          <h3>Steps</h3>
+          <span id="outline-count" class="badge"></span>
+        </div>
+        <div class="search-box">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+          <input id="step-search" type="search" placeholder="Filter steps by id or title…" autocomplete="off" spellcheck="false" aria-label="Filter steps">
+        </div>
+        <div id="status-filters" class="filter-chips" role="group" aria-label="Filter by status">
+          <button class="chip is-active" data-filter="all" type="button">All <span class="chip-count" data-count="all"></span></button>
+          <button class="chip" data-filter="active" type="button">Active <span class="chip-count" data-count="active"></span></button>
+          <button class="chip" data-filter="blocked" type="button">Blocked <span class="chip-count" data-count="blocked"></span></button>
+          <button class="chip" data-filter="pending" type="button">Pending <span class="chip-count" data-count="pending"></span></button>
+          <button class="chip" data-filter="done" type="button">Done <span class="chip-count" data-count="done"></span></button>
+          <button class="chip" data-filter="skipped" type="button">Skipped <span class="chip-count" data-count="skipped"></span></button>
+        </div>
+        <div id="step-outline" class="outline-list"></div>
+      </section>
+    </aside>
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+    <div class="canvas-area">
+      <div class="canvas-toolbar">
+        <div class="toolbar-group left">
+          <a id="export-btn" class="btn" href="#" download title="Download planning.md">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+            <span>Export planning.md</span>
+          </a>
+          <button id="md-btn" class="btn" type="button" title="Open the rendered planning.md">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
+            <span>planning.md</span>
+          </button>
+        </div>
+        <div class="toolbar-group right">
+          <button id="fit-btn" class="btn" type="button" title="Fit graph to view (F)">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3"></path><path d="M21 8V5a2 2 0 0 0-2-2h-3"></path><path d="M3 16v3a2 2 0 0 0 2 2h3"></path><path d="M16 21h3a2 2 0 0 0 2-2v-3"></path></svg>
+            <span>Fit</span>
+          </button>
+          <button id="focus-active-btn" class="btn" type="button" title="Locate the next actionable step">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="7"></circle><circle cx="12" cy="12" r="1.5"></circle><line x1="12" y1="2" x2="12" y2="5"></line><line x1="12" y1="19" x2="12" y2="22"></line><line x1="2" y1="12" x2="5" y2="12"></line><line x1="19" y1="12" x2="22" y2="12"></line></svg>
+            <span>Locate</span>
+          </button>
+          <span class="sep"></span>
+          <button id="zoom-out" class="btn-icon" type="button" title="Zoom out (-)" aria-label="Zoom out">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>
+          </button>
+          <span id="zoom-level" class="zoom-level" aria-live="off">100%</span>
+          <button id="zoom-in" class="btn-icon" type="button" title="Zoom in (+)" aria-label="Zoom in">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="11" y1="8" x2="11" y2="14"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>
+          </button>
+          <button id="zoom-reset" class="btn-icon" type="button" title="Reset zoom to 100% (0)" aria-label="Reset zoom to 100%">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3"></path><path d="M21 8V5a2 2 0 0 0-2-2h-3"></path><path d="M3 16v3a2 2 0 0 0 2 2h3"></path><path d="M16 21h3a2 2 0 0 0 2-2v-3"></path></svg>
+          </button>
+        </div>
+      </div>
+      <div id="diagram-canvas" tabindex="-1">
+        <div id="diagram-world">
+          <svg id="diagram-edges" aria-hidden="true"></svg>
+        </div>
+        <div class="canvas-hint" aria-hidden="true">Drag to pan · Wheel to zoom · Click a node for details · F to fit</div>
+        <div id="next-action-banner" class="next-action" hidden aria-live="polite"></div>
+      </div>
+    </div>
+
+    <aside id="details-panel" class="details-panel" hidden aria-label="Node details"></aside>
+    <aside id="md-drawer" class="md-drawer" hidden aria-label="planning.md preview"></aside>
   </section>
 </main>
 

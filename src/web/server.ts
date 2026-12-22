@@ -12,6 +12,7 @@
  */
 import path from "node:path";
 import fs from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import { GraphError, ProjectNotFoundError, listGraphRefs, listProjects, readGraph, resolveSelection } from "../core/store.js";
@@ -98,21 +99,98 @@ async function resolveProject(name: string, graphId?: string, root?: string): Pr
   return { ref, graph };
 }
 
+interface ProjectSummary {
+  project: string;
+  graphId: string;
+  path: string;
+  updatedAt: string | null;
+  status: "open" | "closed" | "error";
+  steps: number;
+  done: number;
+  skipped: number;
+  active: number;
+  blocked: number;
+  pending: number;
+  nextAction?: { action: string; stepId?: string };
+  error?: string;
+}
+
+const summaryCache = new Map<string, { mtimeMs: number; size: number; summary: ProjectSummary }>();
+
+/** Summary for /api/projects, cached by graph file mtime/size so polling stays cheap. */
+async function summarizeProject(p: { project: string; graphPath: string; path: string }): Promise<ProjectSummary> {
+  const base = { project: p.project, graphId: graphIdFromPath(p.graphPath), path: p.path };
+  let stat: { mtimeMs: number; size: number } | null = null;
+  try {
+    const st = await fs.stat(p.graphPath);
+    stat = { mtimeMs: st.mtimeMs, size: st.size };
+  } catch {
+    // file vanished or unreadable: fall through to readGraph for a consistent error
+  }
+  if (stat) {
+    const cached = summaryCache.get(p.graphPath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.summary;
+  }
+  let summary: ProjectSummary;
+  try {
+    const g = await readGraph(p.graphPath);
+    const count = (status: string): number => g.steps.filter((s) => s.status === status).length;
+    const na = nextAction(g);
+    summary = {
+      ...base,
+      updatedAt: g.meta.updatedAt,
+      status: g.done ? "closed" : "open",
+      steps: g.steps.length,
+      done: count("done"),
+      skipped: count("skipped"),
+      active: count("active"),
+      blocked: count("blocked"),
+      pending: count("pending"),
+      nextAction: { action: na.action, ...(na.stepId ? { stepId: na.stepId } : {}) },
+    };
+  } catch (e) {
+    summary = {
+      ...base,
+      updatedAt: null,
+      status: "error",
+      steps: 0,
+      done: 0,
+      skipped: 0,
+      active: 0,
+      blocked: 0,
+      pending: 0,
+      error: e instanceof Error ? e.message : String(e),
+    };
+  }
+  if (stat) summaryCache.set(p.graphPath, { ...stat, summary });
+  return summary;
+}
+
 const app = express();
 app.disable("x-powered-by");
 
-app.get("/api/projects", handle(async (_req, res) => {
-  const projects = await listProjects();
-  const out: Array<{ project: string; graphId: string; path: string; updatedAt: string; status: "open" | "closed"; steps: number }> = [];
-  for (const p of projects) {
-    try {
-      const g = await readGraph(p.graphPath);
-      out.push({ project: p.project, graphId: graphIdFromPath(p.graphPath), path: p.path, updatedAt: g.meta.updatedAt, status: g.done ? "closed" : "open", steps: g.steps.length });
-    } catch {
-      // registry entry whose graph can no longer be read: skip it (the registry self-cleans on the next write)
-    }
+/** JSON response with revalidation headers (Cache-Control: no-cache + strong ETag/304). */
+function sendJson(req: express.Request, res: express.Response, data: unknown): void {
+  const body = JSON.stringify(data);
+  const etag = `"${createHash("sha1").update(body).digest("hex")}"`;
+  res.set("Cache-Control", "no-cache");
+  res.set("ETag", etag);
+  if (req.headers["if-none-match"] === etag) {
+    res.status(304).end();
+    return;
   }
-  res.json({ projects: out });
+  res.type("application/json; charset=utf-8").send(body);
+}
+
+app.get("/api/health", (_req, res) => {
+  res.json({ ok: true });
+});
+
+app.get("/api/projects", handle(async (req, res) => {
+  const projects = await listProjects();
+  const out: ProjectSummary[] = [];
+  for (const p of projects) out.push(await summarizeProject(p));
+  sendJson(req, res, { projects: out });
 }));
 
 function requestRoot(req: express.Request): string | undefined {
@@ -123,7 +201,7 @@ function requestRoot(req: express.Request): string | undefined {
 const projectHandler = handle(async (req, res) => {
   const { name, graphId } = projectKey(req);
   const { ref, graph } = await resolveProject(name, graphId, requestRoot(req));
-  res.json({ project: graph.meta.project, graphId: graphIdFromPath(ref.graphPath), path: ref.root, updatedAt: graph.meta.updatedAt, nextAction: nextAction(graph), graph });
+  sendJson(req, res, { project: graph.meta.project, graphId: graphIdFromPath(ref.graphPath), path: ref.root, updatedAt: graph.meta.updatedAt, nextAction: nextAction(graph), graph });
 });
 app.get("/api/project/:name", projectHandler);
 app.get("/api/project/:name/:graphId", projectHandler);
@@ -131,6 +209,7 @@ app.get("/api/project/:name/:graphId", projectHandler);
 const digestHandler = handle(async (req, res) => {
   const { name, graphId } = projectKey(req);
   const { ref, graph } = await resolveProject(name, graphId, requestRoot(req));
+  res.set("Cache-Control", "no-cache");
   res.type("text/markdown; charset=utf-8").send(renderDigest(graph, graphIdFromPath(ref.graphPath)));
 });
 app.get("/api/digest/:name", digestHandler);
@@ -157,6 +236,7 @@ app.use((err: unknown, _req: express.Request, res: express.Response, _next: expr
   else if (err instanceof GraphError) status = 422;
   const message = err instanceof Error ? err.message : String(err);
   if (status === 500) console.error(err);
+  res.set("Cache-Control", "no-store");
   res.status(status).json({ error: message });
 });
 

@@ -136,15 +136,35 @@ A folder can hold the main graph plus named graphs for parts of the project:
 
 ## Web UI (optional)
 
-A read-only browser UI renders every registered graph:
+A local read-only browser UI renders every registered graph:
 
 ```bash
 npm run web     # http://127.0.0.1:8790
 ```
 
-Project paths live in the global registry at `$XDG_CONFIG_HOME/opencode-graphs/index.json` (fallback: `~/.config/opencode-graphs/index.json`). Registry writes and graph read-modify-write operations are locked, dead entries are pruned, and a corrupt registry is quarantined as `index.json.corrupt-<timestamp>` instead of being overwritten.
+The UI is an app shell for inspecting graphs (it never writes to them):
+
+- **Project selector** with per-graph progress (closed/total, error states for unreadable graphs).
+- **Sidebar**: project summary, progress bar, status counts, gate-mode chips, purpose, and a searchable/filterable step outline (filter by status or id/title).
+- **Canvas**: adaptive wrapped graph layout that fits the whole plan to the viewport, with substeps indented under their parent. Drag to pan, wheel to zoom, or use the toolbar/keyboard.
+- **Details panel**: fixed panel showing project details or a step's notes, skills, parent/substeps, gate confirmations and timestamps. Click a node, an outline row or the next-action "Locate" button.
+- **Next action banner**: the single next action from `next_action`, styled by action type, with a Locate shortcut when it targets a step.
+- **planning.md drawer**: rendered/raw view, copy, retry on error and download identical to the export.
+- **Themes and accessibility**: dark/light theme (persisted, follows `prefers-color-scheme` initially), keyboard-focusable nodes, ARIA labels, reduced-motion support, responsive layout for narrow screens, and polling paused while the tab is hidden.
+- **Keyboard shortcuts**: `F` fit graph, `L` locate next action, `+`/`-` zoom, `0` reset zoom to 100%, `/` focus step search, `Esc` close drawer/details/sidebar.
+
+Project paths live in the global registry at `$XDG_CONFIG_HOME/opencode-graphs/index.json` (fallback: `~/.config/opencode-graphs/index.json`). Registry writes and graph read-modify-write operations are locked, dead entries are pruned, and a corrupt registry is quarantined as `index.json.corrupt-<timestamp>` instead of being overwritten. Graph locks carry an ownership token so stale-lock reclamation cannot make another process delete a lock it no longer owns.
 
 Two projects with the same folder name in different paths stay distinct: the UI sends `?path=<project path>` on API calls, and direct API calls without `?path` get a `409` listing both candidates.
+
+Web API (read-only):
+
+- `GET /api/health` → `{ ok: true }`.
+- `GET /api/projects` → registered graphs with `status` (`open`/`closed`/`error`), `updatedAt`, `steps`, per-status counts (`done`/`skipped`/`active`/`blocked`/`pending`), a compact `nextAction` (`action` + optional `stepId`), and `error` for unreadable graphs. Summaries are cached by file mtime/size.
+- `GET /api/project/:name[/:graphId][?path=...]` → full graph plus project metadata and `nextAction`.
+- `GET /api/digest/...`, `GET /api/export/...` → markdown digest and `planning.md`.
+
+JSON responses use `Cache-Control: no-cache` with strong `ETag`s; send `If-None-Match` to get `304 Not Modified`, which is what the UI's conditional polling uses.
 
 ## Tests
 
@@ -152,4 +172,4 @@ Two projects with the same folder name in different paths stay distinct: the UI 
 npm test
 ```
 
-Runs schema round-trip, workflow/gate-mode tests (including legacy graph loading, locking, registry quarantine/pruning), MCP protocol tests, digest rendering, and the web UI checks (including same-name project disambiguation). Tests use an isolated temporary `XDG_CONFIG_HOME` so the live registry is never touched.
+Runs schema round-trip, workflow/gate-mode tests (including structural edge cases, legacy graph loading, lock ownership/stale reclamation, registry quarantine/pruning), MCP protocol tests, digest rendering, and the web UI/API checks (progress summaries, corrupt graph visibility, ETags/304, same-name project disambiguation, static UI hooks). Tests use an isolated temporary `XDG_CONFIG_HOME` so the live registry is never touched.

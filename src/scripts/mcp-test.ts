@@ -151,6 +151,21 @@ async function main(): Promise<void> {
     if (!r?.isError) ok("set_planning -> ok");
     else fail("set_planning", textOf(r));
 
+    r = await call(client, "set_planning", {
+      decisions: [
+        { id: "d1", text: "First explicit" },
+        { id: "d2", text: "Second explicit" },
+        { text: "Generated auto", rationale: "must skip used ids" },
+      ],
+    });
+    if (!r?.isError) ok("set_planning with mixed explicit/generated decision ids -> ok");
+    else fail("set_planning decision ids", textOf(r));
+    r = await call(client, "load_graph");
+    const decisionsDigest = textOf(r);
+    if (decisionsDigest.includes("d1: First explicit") && decisionsDigest.includes("d2: Second explicit") && decisionsDigest.includes("d3: Generated auto"))
+      ok("generated decision id skips explicit ids (d3)");
+    else fail("generated decision id", decisionsDigest.split("## Planning")[1] ?? decisionsDigest);
+
     r = await call(client, "add_step", { title: "First step" });
     if (r?.isError && textOf(r).includes("Plan confirmation gate")) ok("add_step before plan confirmation -> plan gate error");
     else fail("plan gate on add_step", r);
@@ -198,6 +213,24 @@ async function main(): Promise<void> {
     if (detail.includes("- State: done") && detail.includes("Work completed") && detail.includes("- Completion gate: confirmed by agent"))
       ok("step_detail -> done notes + agent completion gate");
     else fail("step_detail done", detail);
+
+    r = await call(client, "update_step", {
+      id: "s2",
+      title: "Second renamed",
+      skills: ["tdd"],
+      status: "blocked",
+      notes: { why: "blocked for combo test" },
+    });
+    if (!r?.isError) ok("update_step with status + title + skills -> ok");
+    else fail("update_step combo", textOf(r));
+    r = await call(client, "step_detail", { id: "s2" });
+    const comboDetail = textOf(r);
+    if (comboDetail.includes("Second renamed") && comboDetail.includes("- State: blocked") && comboDetail.includes("- Skills: tdd") && comboDetail.includes("blocked for combo test"))
+      ok("update_step applies title, skills and status together");
+    else fail("update_step combo detail", comboDetail);
+    r = await call(client, "update_step", { id: "s2", status: "active" });
+    if (!r?.isError) ok("update_step blocked -> active after combo -> ok");
+    else fail("update_step unblock", textOf(r));
 
     r = await call(client, "complete_step", { id: "s2", what: "Second completed" });
     if (!r?.isError && textOf(r).includes("(close_project)")) ok("complete_step(s2) -> next action close_project");

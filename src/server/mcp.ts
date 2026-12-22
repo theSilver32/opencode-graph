@@ -24,7 +24,7 @@ import { WorkflowError } from "../core/workflow.js";
 import { REQUIRED_SKILLS, declaredSkillsWarning, requiredSkillsWarning } from "../core/skills.js";
 
 const SERVER_NAME = "opencode-graph";
-const SERVER_VERSION = "0.4.0";
+const SERVER_VERSION = "0.5.0";
 
 /** Injected into the system prompt by OpenCode: guides the agent through the flow. */
 const INSTRUCTIONS = `Per-project planning graph (.opencode/graph.json). Load the state with load_graph at the start of a conversation or before working on a project.
@@ -89,6 +89,24 @@ const cwdGraphSchema = {
   cwd: z.string().optional(),
   graph: z.string().optional(),
 };
+
+/** Assign unique ids to decisions: explicit ids are kept, missing ones get the next free dN. */
+function normalizeDecisionIds(
+  decisions: Array<{ id?: string; text: string; rationale?: string }>,
+): Array<{ id: string; text: string; rationale: string }> {
+  const used = new Set<string>();
+  for (const d of decisions) if (d.id && d.id.trim() !== "") used.add(d.id.trim());
+  let next = 1;
+  return decisions.map((d) => {
+    let id = d.id?.trim();
+    if (!id) {
+      while (used.has(`d${next}`)) next++;
+      id = `d${next}`;
+      used.add(id);
+    }
+    return { id, text: d.text, rationale: d.rationale ?? "" };
+  });
+}
 
 function buildServer(): McpServer {
   const server = new McpServer(
@@ -167,9 +185,7 @@ function buildServer(): McpServer {
           reset = wf.setPlanning(gg, {
             ...(purpose !== undefined ? { purpose } : {}),
             ...(approach !== undefined ? { approach } : {}),
-            ...(decisions !== undefined
-              ? { decisions: decisions.map((d, i) => ({ id: d.id ?? `d${gg.planning.decisions.length + i + 1}`, text: d.text, rationale: d.rationale ?? "" })) }
-              : {}),
+            ...(decisions !== undefined ? { decisions: normalizeDecisionIds(decisions) } : {}),
             ...(mcpServers !== undefined ? { mcpServers } : {}),
           });
         });
@@ -261,7 +277,7 @@ function buildServer(): McpServer {
   server.registerTool(
     "update_step",
     {
-      description: "Update a step's title, skills or notes, or change its state within the structural rules (blocked/skipped; blocked/skipped -> active if a start gate exists). Pending steps start only with confirm_gate(id); done is set only by complete_step.",
+      description: "Update a step's title, skills or notes, and/or change its state within the structural rules (blocked/skipped; blocked/skipped -> active if a start gate exists). Pending steps start only with confirm_gate(id); done is set only by complete_step.",
       inputSchema: z.object({
         ...cwdGraphSchema,
         id: z.string().min(1),
@@ -276,8 +292,12 @@ function buildServer(): McpServer {
         const { ref } = await loadResolved(cwd, graph);
         return withNext(
           await writeGraph(ref, (g) => {
-            if (status !== undefined) wf.transition(g, id, status, notes);
-            else wf.updateStep(g, id, { title, notes, skills });
+            if (status !== undefined) {
+              wf.transition(g, id, status, notes);
+              if (title !== undefined || skills !== undefined) wf.updateStep(g, id, { title, skills });
+            } else {
+              wf.updateStep(g, id, { title, notes, skills });
+            }
           }),
           "Step updated.",
         );

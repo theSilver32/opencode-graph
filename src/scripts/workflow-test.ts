@@ -24,6 +24,7 @@ import { renderDigest } from "../core/digest.js";
 import { renderPlanningMd } from "../core/planning-md.js";
 import { declaredSkillsWarning, skillInstalled } from "../core/skills.js";
 import { createEmptyGraph } from "../core/schema.js";
+import { withFileLock } from "../core/lock.js";
 
 const TMP_ROOT = path.join(os.tmpdir(), "opencode", "wf-test");
 const PROJECT_DIR = path.join(TMP_ROOT, "test-proj");
@@ -183,6 +184,9 @@ async function runTest(projectRef: ProjectRef): Promise<void> {
   await writeGraph(modeRef, (g) => wf.completeStep(g, "s3", { what: "M3 done" }));
   g = await readGraph(modeRef.graphPath);
   check("step without override inherits steps=blocking -> user", stepOf(g, "s3")?.gate.confirmedBy === "user", stepOf(g, "s3")?.gate);
+  await writeGraph(modeRef, (g) => wf.setGateMode(g, ["s2"], "blocking"));
+  g = await readGraph(modeRef.graphPath);
+  check("override equal to the step base mode is pruned", Object.keys(g.gateModes?.overrides ?? {}).length === 0, g.gateModes);
   await writeGraph(modeRef, (g) => wf.setGateMode(g, "all", "auto"));
   g = await readGraph(modeRef.graphPath);
   check('set_gate_mode all auto clears overrides', g.gateModes?.plan === "auto" && g.gateModes?.steps === "auto" && Object.keys(g.gateModes?.overrides ?? {}).length === 0, g.gateModes);
@@ -224,6 +228,10 @@ async function runTest(projectRef: ProjectRef): Promise<void> {
   await expectThrow("add_step with a missing parent", () => writeGraph(subRef, (x) => wf.addStep(x, "Orphan", "sx")));
   await expectThrow("two active steps in the same branch", () => writeGraph(subRef, (x) => wf.confirmStep(x, "s1b")));
   await expectThrow("skipped with open substeps", () => writeGraph(subRef, (x) => wf.transition(x, "s1", "skipped")));
+  await expectThrow("blocking a parent with an active substep fails", () =>
+    writeGraph(subRef, (x) => wf.transition(x, "s1", "blocked")),
+  );
+  await expectThrow("add_step rejects a whitespace-only title", () => writeGraph(subRef, (x) => wf.addStep(x, "   ")));
   const naLeaf = wf.nextAction(gs);
   check("next_action works on active leaf s1aa", naLeaf.action === "work" && naLeaf.message.includes("s1aa"), naLeaf);
 
@@ -254,9 +262,47 @@ async function runTest(projectRef: ProjectRef): Promise<void> {
   await writeGraph(subRef, (x) => wf.transition(x, "s2", "active"));
   check("skipped -> active allowed with existing start gate", stepOf(await readGraph(subRef.graphPath), "s2")?.status === "active");
   await writeGraph(subRef, (x) => wf.completeStep(x, "s2", { what: "Next done" }));
-  await writeGraph(subRef, (x) => wf.closeProject(x, "Substeps completed", "workflow-test"));
-  check("close_project with complete tree", !!(await readGraph(subRef.graphPath)).done);
+  await expectThrow("close_project rejects an empty summary", () =>
+    writeGraph(subRef, (x) => wf.closeProject(x, "   ", "workflow-test")),
+  );
+  await expectThrow("close_project rejects an empty verification", () =>
+    writeGraph(subRef, (x) => wf.closeProject(x, "Substeps completed", "   ")),
+  );
+  await writeGraph(subRef, (x) => wf.closeProject(x, "  Substeps completed  ", " workflow-test "));
+  const closedSub = await readGraph(subRef.graphPath);
+  check(
+    "close_project trims summary/verification",
+    closedSub.done?.summary === "Substeps completed" && closedSub.done?.verification === "workflow-test",
+    closedSub.done,
+  );
   await deleteGraphRef(subRef);
+
+  // Blocked substep is surfaced as the next action.
+  const blockedChildRef = namedRef("blocked-child");
+  await initGraph(blockedChildRef);
+  await writeGraph(blockedChildRef, (g) => {
+    wf.setPlanning(g, { purpose: "Blocked child test", approach: "branch" });
+    wf.confirmPlan(g);
+    wf.addStep(g, "Parent");
+    wf.addStep(g, "Child", "s1");
+  });
+  await writeGraph(blockedChildRef, (g) => wf.transition(g, "s1a", "blocked"));
+  const naBlockedChild = wf.nextAction(await readGraph(blockedChildRef.graphPath));
+  check(
+    "next_action surfaces a blocked substep -> unblock s1a",
+    naBlockedChild.action === "unblock" && naBlockedChild.stepId === "s1a" && naBlockedChild.message.includes("s1a"),
+    naBlockedChild,
+  );
+  await deleteGraphRef(blockedChildRef);
+
+  // close_project requires a confirmed plan.
+  const unconfirmedRef = namedRef("unconfirmed-close");
+  await initGraph(unconfirmedRef);
+  await writeGraph(unconfirmedRef, (g) => wf.setPlanning(g, { purpose: "Unconfirmed", approach: "x" }));
+  await expectThrow("close_project rejects an unconfirmed plan", () =>
+    writeGraph(unconfirmedRef, (g) => wf.closeProject(g, "s", "v")),
+  );
+  await deleteGraphRef(unconfirmedRef);
 
   // Pending -> blocked -> active requires confirm_gate (no start gate yet)
   const pendRef = namedRef("pending-block");
@@ -351,6 +397,21 @@ async function runTest(projectRef: ProjectRef): Promise<void> {
   await writeGraph(fastRef, (g) => wf.addSteps(g, [{ title: "A", skills: ["tdd"] }, { title: "B" }]));
   await writeGraph(fastRef, (g) => wf.completeStep(g, "s1", { what: "a" }));
   await expectThrow("add_step on a closed parent fails", () => writeGraph(fastRef, (g) => wf.addStep(g, "Late", "s1")));
+  await expectThrow("add_steps rejects a missing parent before mutating", () =>
+    writeGraph(fastRef, (g) => wf.addSteps(g, [{ title: "Good" }, { title: "Bad", parent: "nope" }])),
+  );
+  await writeGraph(fastRef, (g) =>
+    wf.addSteps(g, [
+      { title: "  Batch C  " },
+      { title: "Child in same batch", parent: "s3" },
+    ]),
+  );
+  gf = await readGraph(fastRef.graphPath);
+  check(
+    "add_steps supports a parent created earlier in the same batch",
+    stepOf(gf, "s3")?.title === "Batch C" && stepOf(gf, "s3a")?.parent === "s3",
+    gf.steps.map((s) => `${s.id}:${s.title}:${s.parent ?? ""}`),
+  );
   // Locking: concurrent read-modify-write keeps both updates.
   await Promise.all([
     writeGraph(fastRef, (g) => wf.updateStep(g, "s2", { notes: { what: "locked-one" } })),
@@ -359,6 +420,25 @@ async function runTest(projectRef: ProjectRef): Promise<void> {
   gf = await readGraph(fastRef.graphPath);
   const s2notes = stepOf(gf, "s2")?.notes;
   check("concurrent writeGraph calls are serialized (both notes present)", s2notes?.what === "locked-one" && s2notes?.why === "locked-two", s2notes);
+
+  // Lock ownership: stale locks are reclaimed; release never deletes another token's lock.
+  const lockTarget = path.join(TMP_ROOT, "lock-unit-target");
+  const lockPath = `${lockTarget}.lock`;
+  const lockValue = await withFileLock(lockTarget, async () => "first");
+  check("withFileLock returns the callback value and removes its own lock", lockValue === "first" && !(await fs.access(lockPath).then(() => true, () => false)));
+  await fs.writeFile(lockPath, JSON.stringify({ pid: 999999, token: "stale", at: new Date().toISOString() }), "utf8");
+  const past = new Date(Date.now() - 20_000);
+  await fs.utimes(lockPath, past, past);
+  const reclaimed = await withFileLock(lockTarget, async () => "reclaimed");
+  check("stale locks are reclaimed", reclaimed === "reclaimed" && !(await fs.access(lockPath).then(() => true, () => false)));
+  await withFileLock(lockTarget, async () => {
+    await fs.writeFile(lockPath, JSON.stringify({ pid: process.pid, token: "someone-else", at: new Date().toISOString() }), "utf8");
+  });
+  check(
+    "releasing a lock leaves a lock owned by a different token in place",
+    await fs.access(lockPath).then(() => true, () => false),
+  );
+  await fs.rm(lockPath, { force: true });
   await deleteGraphRef(fastRef);
 
   // --- Empty graph next actions --------------------------------------------------------
