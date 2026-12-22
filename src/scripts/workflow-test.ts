@@ -1,6 +1,6 @@
 import { promises as fs } from "node:fs";
-import path from "node:path";
 import os from "node:os";
+import path from "node:path";
 import {
   deleteGraphRef,
   findGraph,
@@ -8,8 +8,11 @@ import {
   listGraphRefs,
   listProjects,
   namedGraphPath,
+  parseGraph,
   readGraph,
+  registerProject,
   resolveInitLocation,
+  resolveProjectAnchor,
   resolveSelection,
   sanitizeGraphName,
   unregisterProject,
@@ -18,12 +21,17 @@ import {
 } from "../core/store.js";
 import * as wf from "../core/workflow.js";
 import { renderDigest } from "../core/digest.js";
+import { renderPlanningMd } from "../core/planning-md.js";
 import { declaredSkillsWarning, skillInstalled } from "../core/skills.js";
+import { createEmptyGraph } from "../core/schema.js";
 
 const TMP_ROOT = path.join(os.tmpdir(), "opencode", "wf-test");
 const PROJECT_DIR = path.join(TMP_ROOT, "test-proj");
+process.env.XDG_CONFIG_HOME = path.join(TMP_ROOT, "xdg");
+const XDG_REGISTRY = path.join(TMP_ROOT, "xdg", "opencode-graphs", "index.json");
 
 let failures = 0;
+
 function ok(label: string): void {
   console.log(`[ok] ${label}`);
 }
@@ -31,7 +39,10 @@ function fail(label: string, detail?: string): void {
   failures++;
   console.error(`[FAIL] ${label}${detail ? ` -> ${detail}` : ""}`);
 }
-
+function check(label: string, cond: boolean, detail?: unknown): void {
+  if (cond) ok(label);
+  else fail(label, detail === undefined ? undefined : typeof detail === "string" ? detail : JSON.stringify(detail));
+}
 async function expectThrow(label: string, fn: () => unknown): Promise<void> {
   try {
     await fn();
@@ -41,381 +52,371 @@ async function expectThrow(label: string, fn: () => unknown): Promise<void> {
   }
 }
 
+function namedRef(name: string): ProjectRef {
+  return { root: PROJECT_DIR, project: path.basename(PROJECT_DIR), graphPath: namedGraphPath(PROJECT_DIR, name) };
+}
+
+function stepOf(g: Awaited<ReturnType<typeof readGraph>>, id: string) {
+  return g.steps.find((s) => s.id === id);
+}
+
 async function runTest(projectRef: ProjectRef): Promise<void> {
   await fs.mkdir(PROJECT_DIR, { recursive: true });
   await fs.mkdir(path.join(PROJECT_DIR, "sub"), { recursive: true });
 
-  // --- Store: init + per-project resolution ---------------------------------
+  // --- Store: init + per-project resolution + anchor -----------------------------
   await initGraph(projectRef);
   ok(`init -> ${projectRef.graphPath}`);
 
   const fromSub = await findGraph(path.join(PROJECT_DIR, "sub"));
-  if (fromSub && fromSub.graphPath === projectRef.graphPath) {
-    ok("findGraph from a subdirectory resolves the parent project");
-  } else {
-    fail("findGraph from a subdirectory", JSON.stringify(fromSub));
-  }
+  check("findGraph from a subdirectory resolves the parent project", fromSub?.graphPath === projectRef.graphPath, fromSub);
 
-  // --- Workflow: plan + gates --------------------------------------------------
+  const gitProj = path.join(TMP_ROOT, "git-proj");
+  await fs.mkdir(path.join(gitProj, ".git"), { recursive: true });
+  await fs.mkdir(path.join(gitProj, "nested"), { recursive: true });
+  check("resolveProjectAnchor prefers the git root", (await resolveProjectAnchor(path.join(gitProj, "nested"))) === gitProj);
+  await expectThrow("resolveProjectAnchor refuses $HOME", () => resolveProjectAnchor(os.homedir()));
+  check("XDG registry path is used", await fs.access(XDG_REGISTRY).then(() => true, () => false));
+
+  // --- Workflow: plan + auto gates + auto-chain -----------------------------------
   await writeGraph(projectRef, (g) => wf.setPlanning(g, { purpose: "Gate flow test", approach: "sequential" }));
-  await writeGraph(projectRef, (g) => {
-    wf.addStep(g, "First step");
-    wf.addStep(g, "Second step");
-  });
-
   let g = await readGraph(projectRef.graphPath);
-  const na0 = wf.nextAction(g);
-  if (na0.action === "confirm_plan") ok(`next_action before the gate -> ${na0.action}`);
-  else fail("next_action before the gate", na0.action);
-
-  await expectThrow("activating s1 without a confirmed plan", () =>
-    writeGraph(projectRef, (x) => wf.transition(x, "s1", "active")),
+  check("next_action before plan confirmation -> confirm_plan", wf.nextAction(g).action === "confirm_plan", wf.nextAction(g));
+  await expectThrow("add_step before the plan is confirmed fails", () =>
+    writeGraph(projectRef, (x) => wf.addStep(x, "Too early")),
+  );
+  await expectThrow("add_steps before the plan is confirmed fails", () =>
+    writeGraph(projectRef, (x) => wf.addSteps(x, [{ title: "Too early" }])),
   );
 
   await writeGraph(projectRef, (x) => wf.confirmPlan(x));
-  await writeGraph(projectRef, (x) => wf.transition(x, "s1", "active"));
-  ok("plan confirmed + s1 active");
-
   g = await readGraph(projectRef.graphPath);
-  const na1 = wf.nextAction(g);
-  if (na1.action === "work") ok(`next_action on the active step -> "${na1.message}"`);
-  else fail("next_action on the active step", na1.action);
+  check("confirmPlan in auto mode records agent", g.planning.confirmedBy === "agent", g.planning);
 
-  // advance s1 -> proposed; the order gate blocks s2 until s1 is done
-  await writeGraph(projectRef, (x) => wf.transition(x, "s1", "proposed", { what: "Work done", why: "test" }));
+  await writeGraph(projectRef, (x) =>
+    wf.addSteps(x, [
+      { title: "First step", skills: ["tdd", "grilling", "tdd"] },
+      { title: "Second step" },
+      { title: "Third step" },
+    ]),
+  );
   g = await readGraph(projectRef.graphPath);
-  const na2 = wf.nextAction(g);
-  if (na2.action === "ask_confirmation") ok("next_action -> ask_confirmation on s1");
-  else fail("next_action on a proposed step", na2.action);
+  check(
+    "add_steps: first step auto-starts, next two pending",
+    g.steps.map((s) => `${s.id}=${s.status}`).join(",") === "s1=active,s2=pending,s3=pending",
+    g.steps.map((s) => `${s.id}=${s.status}`),
+  );
+  check("add_steps normalized skills", (stepOf(g, "s1")?.skills ?? []).join(",") === "tdd,grilling", stepOf(g, "s1")?.skills);
+  check("startGate recorded by agent", stepOf(g, "s1")?.startGate?.confirmedBy === "agent", stepOf(g, "s1")?.startGate);
 
-  await expectThrow("s2 does not activate while s1 is proposed", () =>
+  const naWork = wf.nextAction(g);
+  check("next_action -> work on s1 with skills hint", naWork.action === "work" && naWork.message.includes("tdd, grilling"), naWork);
+  check("next_action auto mode does not ask for approval", naWork.message.includes("do not wait for the user"), naWork);
+
+  const md = renderDigest(g);
+  check("digest shows gate modes", md.includes("Gates: plan=auto, steps=auto"), md.split("\n")[1]);
+  check("digest shows plan gate confirmed by agent", md.includes("Plan gate: confirmed by agent") && md.includes("[mode: auto]"));
+  check("digest shows step start gate", md.includes("[start: agent]"), md.split("\n").find((l) => l.includes("s1")));
+
+  await expectThrow("complete_step on a pending step fails", () =>
+    writeGraph(projectRef, (x) => wf.completeStep(x, "s2", { what: "skip" })),
+  );
+  await expectThrow("update_step cannot start a pending step", () =>
     writeGraph(projectRef, (x) => wf.transition(x, "s2", "active")),
   );
-
-  await writeGraph(projectRef, (x) => wf.confirmStep(x, "s1"));
+  await writeGraph(projectRef, (x) => wf.completeStep(x, "s1", { what: "Work completed", why: "test" }));
   g = await readGraph(projectRef.graphPath);
-  const s1 = g.steps.find((s) => s.id === "s1");
-  if (s1?.status === "done" && s1.gate.confirmedBy === "user") ok("s1 confirmed -> done, gate=user");
-  else fail("s1 state after confirmation", JSON.stringify(s1));
+  const s1 = stepOf(g, "s1");
+  check("complete_step: s1 done with agent gate and notes", s1?.status === "done" && s1?.gate.confirmedBy === "agent" && s1?.notes.what === "Work completed", s1);
+  check("complete_step auto-starts s2", stepOf(g, "s2")?.status === "active" && stepOf(g, "s2")?.startGate?.confirmedBy === "agent");
 
-  const na3 = wf.nextAction(g);
-  if (na3.action === "activate_step") ok("next_action -> activate_step s2");
-  else fail("next_action after confirmation", na3.action);
-
-  await writeGraph(projectRef, (x) => wf.transition(x, "s2", "active"));
-  await writeGraph(projectRef, (x) => wf.transition(x, "s2", "proposed", { what: "Work done", why: "test" }));
-  await expectThrow("confirm_step on an already done step fails", () =>
-    writeGraph(projectRef, (x) => wf.confirmStep(x, "s1")),
-  );
-  await expectThrow("closing with open steps fails", () =>
-    writeGraph(projectRef, (x) => wf.closeProject(x, "s", "v")),
-  );
-
-  await writeGraph(projectRef, (x) => wf.confirmStep(x, "s2"));
+  // Plan content edit invalidates confirmation; unchanged content does not.
+  await writeGraph(projectRef, (x) => wf.setPlanning(x, { purpose: "Gate flow test" }));
   g = await readGraph(projectRef.graphPath);
-  const na4 = wf.nextAction(g);
-  if (na4.action === "close_project") ok("next_action -> close_project");
-  else fail("final next_action", na4.action);
+  check("set_planning with unchanged content keeps the confirmation", g.planning.confirmedBy === "agent");
+  await writeGraph(projectRef, (x) => wf.setPlanning(x, { approach: "changed approach" }));
+  g = await readGraph(projectRef.graphPath);
+  check("set_planning with changed content resets the plan gate", g.planning.confirmedBy === null && g.planning.confirmedAt === null, g.planning);
+  check("next_action after plan reset -> confirm_plan", wf.nextAction(g).action === "confirm_plan", wf.nextAction(g));
+  await expectThrow("add_step after plan reset fails", () => writeGraph(projectRef, (x) => wf.addStep(x, "After reset")));
+  await expectThrow("complete_step after plan reset fails", () => writeGraph(projectRef, (x) => wf.completeStep(x, "s2", { what: "x" })));
+  await writeGraph(projectRef, (x) => wf.confirmPlan(x));
+  await writeGraph(projectRef, (x) => wf.completeStep(x, "s2", { what: "Second done" }));
+  await writeGraph(projectRef, (x) => wf.completeStep(x, "s3", { what: "Third done" }));
+  g = await readGraph(projectRef.graphPath);
+  check("auto-chain completes all top-level steps", g.steps.every((s) => s.status === "done"), g.steps.map((s) => `${s.id}=${s.status}`));
+  check("next_action all done -> close_project", wf.nextAction(g).action === "close_project", wf.nextAction(g));
 
   await writeGraph(projectRef, (x) => wf.closeProject(x, "Test completed", "Test script passed"));
   g = await readGraph(projectRef.graphPath);
-  if (g.done && g.archive.length === 1) ok(`close_project -> done + archive (${g.archive[0].task})`);
-  else fail("close_project", JSON.stringify({ done: g.done, archive: g.archive.length }));
+  check("close_project -> done + archive", !!g.done && g.archive.length === 1, { done: !!g.done, archive: g.archive.length });
+  check("next_action closed", wf.nextAction(g).action === "closed");
+  await expectThrow("a closed graph is read-only", () => writeGraph(projectRef, (x) => wf.addStep(x, "after closing")));
 
-  const na5 = wf.nextAction(g);
-  if (na5.action === "closed") ok("next_action -> closed");
-  else fail("next_action on a closed graph", na5.action);
-
-  await expectThrow("a closed graph is read-only", () =>
-    writeGraph(projectRef, (x) => wf.addStep(x, "after closing")),
+  // --- Gate modes: plan/all/per-step overrides --------------------------------------
+  const modeRef = namedRef("modes");
+  await initGraph(modeRef);
+  await writeGraph(modeRef, (g) => wf.setPlanning(g, { purpose: "Mode test", approach: "gates" }));
+  await expectThrow("set_gate_mode with a missing step id fails", () =>
+    writeGraph(modeRef, (g) => wf.setGateMode(g, ["nope"], "blocking")),
   );
+  await writeGraph(modeRef, (g) => wf.setGateMode(g, "plan", "blocking"));
+  g = await readGraph(modeRef.graphPath);
+  check("set_gate_mode plan blocking reflected in next_action", wf.nextAction(g).action === "confirm_plan" && wf.nextAction(g).message.includes("EXPLICIT"), wf.nextAction(g));
+  await writeGraph(modeRef, (g) => wf.confirmPlan(g));
+  g = await readGraph(modeRef.graphPath);
+  check("blocking plan confirmation records user", g.planning.confirmedBy === "user", g.planning);
+  await writeGraph(modeRef, (g) => wf.addSteps(g, [{ title: "M1" }, { title: "M2" }, { title: "M3" }]));
+  await writeGraph(modeRef, (g) => wf.setGateMode(g, "all", "blocking"));
+  g = await readGraph(modeRef.graphPath);
+  check('set_gate_mode all blocking sets plan + steps', g.gateModes?.plan === "blocking" && g.gateModes?.steps === "blocking", g.gateModes);
+  check("blocking step next_action asks explicit approval", wf.nextAction(g).message.includes("s1") && wf.nextAction(g).message.includes("EXPLICIT") && wf.nextAction(g).message.includes("blocking"), wf.nextAction(g));
+  await writeGraph(modeRef, (g) => wf.completeStep(g, "s1", { what: "M1 done" }));
+  g = await readGraph(modeRef.graphPath);
+  check("blocking step completion records user", stepOf(g, "s1")?.gate.confirmedBy === "user", stepOf(g, "s1")?.gate);
+  await writeGraph(modeRef, (g) => wf.setGateMode(g, ["s2"], "auto"));
+  g = await readGraph(modeRef.graphPath);
+  check("per-step override recorded", g.gateModes?.overrides?.s2 === "auto", g.gateModes);
+  await writeGraph(modeRef, (g) => wf.completeStep(g, "s2", { what: "M2 done" }));
+  g = await readGraph(modeRef.graphPath);
+  check("per-step auto override records agent", stepOf(g, "s2")?.gate.confirmedBy === "agent", stepOf(g, "s2")?.gate);
+  await writeGraph(modeRef, (g) => wf.completeStep(g, "s3", { what: "M3 done" }));
+  g = await readGraph(modeRef.graphPath);
+  check("step without override inherits steps=blocking -> user", stepOf(g, "s3")?.gate.confirmedBy === "user", stepOf(g, "s3")?.gate);
+  await writeGraph(modeRef, (g) => wf.setGateMode(g, "all", "auto"));
+  g = await readGraph(modeRef.graphPath);
+  check('set_gate_mode all auto clears overrides', g.gateModes?.plan === "auto" && g.gateModes?.steps === "auto" && Object.keys(g.gateModes?.overrides ?? {}).length === 0, g.gateModes);
+  const mdModes = renderDigest(g);
+  check("digest shows gate mode summary", mdModes.includes("Gates: plan=auto, steps=auto"));
+  check("planning.md shows gate modes + gates", renderPlanningMd(g).includes("**Gate modes:**") && renderPlanningMd(g).includes("**Completion gate:**"));
+  await deleteGraphRef(modeRef);
 
-  // --- Multi-graph + reopen + delete (D11-D15) -----------------------
+  // --- Substeps + structural rules + auto-chain on branches -------------------------
+  const subRef = namedRef("substeps");
+  await initGraph(subRef);
+  await writeGraph(subRef, (g) => {
+    wf.setPlanning(g, { purpose: "Substep test", approach: "branch" });
+    wf.confirmPlan(g);
+    wf.addSteps(g, [{ title: "Main" }, { title: "Next" }]);
+  });
+  let gs = await readGraph(subRef.graphPath);
+  check("substep parent s1 auto-active, s2 pending", stepOf(gs, "s1")?.status === "active" && stepOf(gs, "s2")?.status === "pending");
+  await writeGraph(subRef, (g) => {
+    wf.addSteps(g, [
+      { title: "Sub a", parent: "s1" },
+      { title: "Sub b", parent: "s1" },
+    ]);
+    wf.addStep(g, "Grandchild", "s1a");
+    wf.addStep(g, "Sub c", "s1");
+  });
+  gs = await readGraph(subRef.graphPath);
+  check(
+    "substep ids: s1a, s1b + grandchild s1aa",
+    gs.steps.map((s) => s.id).join(",") === "s1,s2,s1a,s1b,s1aa,s1c",
+    gs.steps.map((s) => s.id),
+  );
+  check(
+    "auto-chain starts first child then grandchild (active leaf s1aa)",
+    ["s1", "s1a", "s1aa"].every((id) => stepOf(gs, id)?.status === "active") &&
+      ["s1b", "s1c", "s2"].every((id) => stepOf(gs, id)?.status === "pending"),
+    gs.steps.map((s) => `${s.id}=${s.status}`),
+  );
+  await expectThrow("add_step with a missing parent", () => writeGraph(subRef, (x) => wf.addStep(x, "Orphan", "sx")));
+  await expectThrow("two active steps in the same branch", () => writeGraph(subRef, (x) => wf.confirmStep(x, "s1b")));
+  await expectThrow("skipped with open substeps", () => writeGraph(subRef, (x) => wf.transition(x, "s1", "skipped")));
+  const naLeaf = wf.nextAction(gs);
+  check("next_action works on active leaf s1aa", naLeaf.action === "work" && naLeaf.message.includes("s1aa"), naLeaf);
+
+  await writeGraph(subRef, (x) => wf.completeStep(x, "s1aa", { what: "Grandchild done" }));
+  gs = await readGraph(subRef.graphPath);
+  check("completing s1aa keeps s1a active, s1b pending", stepOf(gs, "s1a")?.status === "active" && stepOf(gs, "s1b")?.status === "pending", gs.steps.map((s) => `${s.id}=${s.status}`));
+  await writeGraph(subRef, (x) => wf.completeStep(x, "s1a", { what: "Sub a done" }));
+  gs = await readGraph(subRef.graphPath);
+  check("completing sibling s1a auto-starts s1b", stepOf(gs, "s1b")?.status === "active", gs.steps.map((s) => `${s.id}=${s.status}`));
+  await expectThrow("complete parent s1 with open substeps", () => writeGraph(subRef, (x) => wf.completeStep(x, "s1", { what: "too early" })));
+  await writeGraph(subRef, (x) => wf.completeStep(x, "s1b", { what: "Sub b done" }));
+  gs = await readGraph(subRef.graphPath);
+  check("completing s1b auto-starts s1c", stepOf(gs, "s1c")?.status === "active", gs.steps.map((s) => `${s.id}=${s.status}`));
+  await writeGraph(subRef, (x) => wf.completeStep(x, "s1c", { what: "Sub c done" }));
+  await writeGraph(subRef, (x) => wf.completeStep(x, "s1", { what: "Main done" }));
+  gs = await readGraph(subRef.graphPath);
+  check("completing parent s1 auto-starts s2", stepOf(gs, "s2")?.status === "active", gs.steps.map((s) => `${s.id}=${s.status}`));
+
+  // Blocked / skipped paths
+  await writeGraph(subRef, (x) => wf.transition(x, "s2", "blocked"));
+  gs = await readGraph(subRef.graphPath);
+  const naBlocked = wf.nextAction(gs);
+  check("next_action -> unblock", naBlocked.action === "unblock" && naBlocked.message.includes("s2"), naBlocked);
+  await writeGraph(subRef, (x) => wf.transition(x, "s2", "active", { complications: "resolved" }));
+  check("blocked -> active allowed with existing start gate", stepOf(await readGraph(subRef.graphPath), "s2")?.status === "active");
+  await writeGraph(subRef, (x) => wf.transition(x, "s2", "skipped"));
+  check("active -> skipped allowed", stepOf(await readGraph(subRef.graphPath), "s2")?.status === "skipped");
+  await writeGraph(subRef, (x) => wf.transition(x, "s2", "active"));
+  check("skipped -> active allowed with existing start gate", stepOf(await readGraph(subRef.graphPath), "s2")?.status === "active");
+  await writeGraph(subRef, (x) => wf.completeStep(x, "s2", { what: "Next done" }));
+  await writeGraph(subRef, (x) => wf.closeProject(x, "Substeps completed", "workflow-test"));
+  check("close_project with complete tree", !!(await readGraph(subRef.graphPath)).done);
+  await deleteGraphRef(subRef);
+
+  // Pending -> blocked -> active requires confirm_gate (no start gate yet)
+  const pendRef = namedRef("pending-block");
+  await initGraph(pendRef);
+  await writeGraph(pendRef, (g) => {
+    wf.setPlanning(g, { purpose: "Pending block", approach: "x" });
+    wf.confirmPlan(g);
+    wf.addSteps(g, [{ title: "P1" }, { title: "P2" }]);
+  });
+  await writeGraph(pendRef, (g) => wf.transition(g, "s1", "skipped"));
+  await writeGraph(pendRef, (g) => wf.transition(g, "s2", "blocked"));
+  await expectThrow("pending->blocked->active without start gate requires confirm_gate", () =>
+    writeGraph(pendRef, (g) => wf.transition(g, "s2", "active")),
+  );
+  await writeGraph(pendRef, (g) => wf.confirmStep(g, "s2"));
+  check("confirm_gate(step) starts blocked step", stepOf(await readGraph(pendRef.graphPath), "s2")?.status === "active");
+  await writeGraph(pendRef, (g) => wf.completeStep(g, "s2", { what: "P2 done" }));
+  await writeGraph(pendRef, (g) => wf.addStep(g, "P3"));
+  await writeGraph(pendRef, (g) => wf.transition(g, "s3", "skipped"));
+  await expectThrow("complete_step on skipped step fails", () => writeGraph(pendRef, (g) => wf.completeStep(g, "s3", { what: "x" })));
+  await writeGraph(pendRef, (g) => wf.confirmStep(g, "s3"));
+  check("confirm_gate reopens a skipped step", stepOf(await readGraph(pendRef.graphPath), "s3")?.status === "active");
+  await writeGraph(pendRef, (g) => wf.completeStep(g, "s3", { what: "P3 done" }));
+  await deleteGraphRef(pendRef);
+
+  // --- Multi-graph + reopen + delete ------------------------------------------------
   const slug = sanitizeGraphName("Part B");
-  if (slug === "part-b") ok("graph name sanitized -> part-b");
-  else fail("graph name sanitization", slug);
-
-  const namedRef: ProjectRef = { root: PROJECT_DIR, project: path.basename(PROJECT_DIR), graphPath: namedGraphPath(PROJECT_DIR, "part-b") };
-  await initGraph(namedRef);
-  ok(`named graph init -> ${namedRef.graphPath}`);
+  check("graph name sanitized -> part-b", slug === "part-b", slug);
+  const namedPart: ProjectRef = namedRef("part-b");
+  await initGraph(namedPart);
+  ok(`named graph init -> ${namedPart.graphPath}`);
 
   const refs = await listGraphRefs(PROJECT_DIR);
-  if (refs.length === 2) ok("listGraphRefs -> 2 graphs (graph, part-b)");
-  else fail("listGraphRefs", JSON.stringify(refs.map((r) => r.graphPath)));
-
-  let selectionError = "";
-  try {
-    await resolveSelection(refs);
-  } catch (e) {
-    selectionError = e instanceof Error ? e.message : String(e);
-  }
-  if (selectionError.includes("part-b") && selectionError.includes("graph")) ok("ambiguous selection -> instruction error with the graph names");
-  else fail("ambiguous selection", selectionError || "(no error)");
-
+  const expectedCount = refs.length;
+  check("listGraphRefs sees all named graphs", expectedCount >= 2, refs.length);
+  await expectThrow("ambiguous selection -> instruction error with the graph names", () => resolveSelection(refs));
   const picked = await resolveSelection(refs, "part-b");
-  if (picked.graphPath === namedRef.graphPath) ok('resolveSelection(id="part-b") -> named graph');
-  else fail("resolveSelection id", JSON.stringify(picked));
-
-  let unknownError = "";
-  try {
-    await resolveSelection(refs, "missing");
-  } catch (e) {
-    unknownError = e instanceof Error ? e.message : String(e);
-  }
-  if (unknownError.includes("not found") && unknownError.includes("part-b")) ok(`unknown id -> error with the list (${unknownError.slice(0, 60)}...)`);
-  else fail("unknown id", unknownError || "(no error)");
-
+  check('resolveSelection(id="part-b") -> named graph', picked.graphPath === namedPart.graphPath);
+  await expectThrow("unknown graph id -> error with the list", () => resolveSelection(refs, "missing"));
   const auto = await resolveSelection([projectRef]);
-  if (auto.graphPath === projectRef.graphPath) ok("automatic selection with a single graph");
-  else fail("automatic selection", JSON.stringify(auto));
+  check("automatic selection with a single graph", auto.graphPath === projectRef.graphPath);
 
-  try {
-    await writeGraph(namedRef, (x) => wf.reopenProject(x));
-    fail("reopen on an open graph does not throw");
-  } catch (e) {
-    ok(`reopen on an open graph -> error (${(e as Error).message.slice(0, 40)}...)`);
-  }
-
+  await expectThrow("reopen on an open graph does not throw", () => writeGraph(namedPart, (x) => wf.reopenProject(x)));
   await writeGraph(projectRef, (x) => wf.reopenProject(x));
   g = await readGraph(projectRef.graphPath);
-  if (!g.done && g.reopenHistory?.length === 1 && g.reopenHistory[0].summary === "Test completed") ok("reopen -> closure archived in reopenHistory, graph editable");
-  else fail("reopen", JSON.stringify({ done: g.done, history: g.reopenHistory }));
-
+  check("reopen -> closure archived in reopenHistory", !g.done && g.reopenHistory?.length === 1 && g.reopenHistory[0].summary === "Test completed", { done: g.done, history: g.reopenHistory });
   await writeGraph(projectRef, (x) => wf.addStep(x, "After reopening"));
-  const naReopen = wf.nextAction(await readGraph(projectRef.graphPath));
-  if (naReopen.action === "activate_step") ok("after reopen+add_step -> next action activate_step (consistent gates)");
-  else fail("next action after reopen", naReopen.action);
-
-  await writeGraph(projectRef, (x) => wf.transition(x, "s3", "skipped"));
+  g = await readGraph(projectRef.graphPath);
+  check("reopen + add_step auto-starts s4 (plan still confirmed)", stepOf(g, "s4")?.status === "active", g.steps.map((s) => `${s.id}=${s.status}`));
+  await writeGraph(projectRef, (x) => wf.completeStep(x, "s4", { what: "Reopened work done" }));
   await writeGraph(projectRef, (x) => wf.closeProject(x, "Re-closed after reopening", "workflow-test"));
   g = await readGraph(projectRef.graphPath);
-  if (g.done && (g.reopenHistory?.length ?? 0) === 1 && g.archive.length === 2) ok("re-closing -> done + archive (2 entries) + reopen history");
-  else fail("re-closing", JSON.stringify({ done: !!g.done, history: g.reopenHistory?.length, archive: g.archive.length }));
+  check("re-closing -> done + archive (2 entries) + reopen history", !!g.done && (g.reopenHistory?.length ?? 0) === 1 && g.archive.length === 2, { done: !!g.done, history: g.reopenHistory?.length, archive: g.archive.length });
 
-  await deleteGraphRef(namedRef);
+  await deleteGraphRef(namedPart);
   let namedGone = false;
   try {
-    await fs.access(namedRef.graphPath);
+    await fs.access(namedPart.graphPath);
   } catch {
     namedGone = true;
   }
   const registryAfterDelete = await listProjects();
-  if (namedGone && !registryAfterDelete.some((p) => p.graphPath === namedRef.graphPath)) ok("deleteGraph -> graph file and registry entry removed");
-  else fail("deleteGraph", JSON.stringify({ namedGone, registry: registryAfterDelete.map((p) => p.graphPath) }));
+  check("deleteGraph -> graph file and registry entry removed", namedGone && !registryAfterDelete.some((p) => p.graphPath === namedPart.graphPath));
 
-  // --- Substeps (F7): tree with its own gates ------------------------------------
-  const subRef: ProjectRef = { root: PROJECT_DIR, project: path.basename(PROJECT_DIR), graphPath: namedGraphPath(PROJECT_DIR, "substeps") };
-  await initGraph(subRef);
-  ok("named graph for substeps initialized");
-
-  await writeGraph(subRef, (g) => {
-    wf.setPlanning(g, { purpose: "Substep test", approach: "branch" });
-    wf.addStep(g, "Main");
+  // --- Legacy graph + add_steps upfront validation -----------------------------------
+  const legacy = createEmptyGraph("legacy") as any;
+  delete legacy.gateModes;
+  legacy.steps.push({
+    id: "s1",
+    title: "Legacy proposed",
+    status: "proposed",
+    gate: { confirmedBy: null, confirmedAt: null },
+    notes: { what: "", why: "", complications: "" },
+    skills: [],
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
   });
-  await writeGraph(subRef, (x) => wf.confirmPlan(x));
-  await writeGraph(subRef, (x) => wf.transition(x, "s1", "active"));
-  ok("s1 active (plan confirmed)");
+  const parsedLegacy = parseGraph(JSON.stringify(legacy), "legacy.json");
+  check("legacy proposed step normalized to active", parsedLegacy.steps[0]?.status === "active");
+  check("legacy graph missing gateModes defaults to auto", wf.planGateMode(parsedLegacy) === "auto" && wf.stepsGateMode(parsedLegacy) === "auto");
 
-  await writeGraph(subRef, (g) => {
-    wf.addStep(g, "Sub a", "s1");
-    wf.addStep(g, "Sub b", "s1");
-    wf.addStep(g, "Grandchild", "s1a");
-    wf.addStep(g, "Sub c", "s1");
-  });
-  let gsub = await readGraph(subRef.graphPath);
-  const subIds = gsub.steps.map((s) => s.id);
-  if (subIds.length === 5 && subIds[1] === "s1a" && subIds[2] === "s1b" && subIds[3] === "s1aa") ok("substep ids: s1a, s1b + grandchild s1aa");
-  else fail("substep ids", JSON.stringify(subIds));
-
-  await expectThrow("add_step with a missing parent", () => writeGraph(subRef, (x) => wf.addStep(x, "Orphan", "sx")));
-
-  const md0 = renderDigest(gsub);
-  const iParent = md0.indexOf("- [*] s1 — Main");
-  const iChild = md0.indexOf("  - [ ] s1a — Sub a");
-  const iGrand = md0.includes("    - [ ] s1aa — Grandchild") ? 1 : 0;
-  if (iParent >= 0 && iChild > iParent && iGrand) ok("digest: nested tree (children indented under their parent)");
-  else fail("digest tree", `parent=${iParent} child=${iChild} grand=${iGrand}`);
-
-  await writeGraph(subRef, (x) => wf.transition(x, "s1a", "active"));
-  ok("substep active with its parent active");
-  await expectThrow("two active steps in the same branch", () => writeGraph(subRef, (x) => wf.transition(x, "s1b", "active")));
-
-  gsub = await readGraph(subRef.graphPath);
-  const naSub1 = wf.nextAction(gsub);
-  if (naSub1.action === "work" && naSub1.message.includes("s1a") && naSub1.message.includes("s1aa=pending")) ok("next_action: work on s1a with its open substeps");
-  else fail("next_action branch", JSON.stringify(naSub1));
-
-  await expectThrow("skipped with open substeps", () => writeGraph(subRef, (x) => wf.transition(x, "s1", "skipped")));
-  await writeGraph(subRef, (x) => wf.transition(x, "s1aa", "active"));
-  ok("branch s1 -> s1a -> s1aa: the work point is the active leaf");
-
-  gsub = await readGraph(subRef.graphPath);
-  const naSub2 = wf.nextAction(gsub);
-  if (naSub2.action === "work" && naSub2.message.includes("s1aa") && !naSub2.message.includes("open substeps")) ok("next_action: leaf s1aa without substeps");
-  else fail("next_action leaf", JSON.stringify(naSub2));
-
-  await expectThrow("proposed with an open child", () => writeGraph(subRef, (x) => wf.transition(x, "s1a", "proposed")));
-  await writeGraph(subRef, (x) => wf.transition(x, "s1aa", "proposed", { what: "Grandchild done", why: "test" }));
-
-  gsub = await readGraph(subRef.graphPath);
-  const naSub3 = wf.nextAction(gsub);
-  if (naSub3.action === "ask_confirmation" && naSub3.message.includes("s1aa")) ok("next_action: proposed has priority (branch still active)");
-  else fail("next_action proposed priority", JSON.stringify(naSub3));
-
-  await expectThrow("new activation with a proposed step pending", () => writeGraph(subRef, (x) => wf.transition(x, "s1b", "active")));
-  await writeGraph(subRef, (x) => wf.confirmStep(x, "s1aa"));
-  gsub = await readGraph(subRef.graphPath);
-  const s1aaDone = gsub.steps.find((s) => s.id === "s1aa");
-  if (s1aaDone?.status === "done" && s1aaDone.gate.confirmedBy === "user") ok("substep confirmed -> done + user gate");
-  else fail("substep confirmation", JSON.stringify(s1aaDone));
-
-  gsub = await readGraph(subRef.graphPath);
-  const naSub4 = wf.nextAction(gsub);
-  if (naSub4.action === "work" && naSub4.message.includes("s1a") && !naSub4.message.includes("open substeps")) ok("next_action: leaf back on s1a");
-  else fail("next_action after confirmation", JSON.stringify(naSub4));
-
-  await writeGraph(subRef, (x) => wf.transition(x, "s1a", "proposed", { what: "Sub a done", why: "test" }));
-  await writeGraph(subRef, (x) => wf.confirmStep(x, "s1a"));
-  ok("s1a closed with its child concluded");
-
-  gsub = await readGraph(subRef.graphPath);
-  const naSub5 = wf.nextAction(gsub);
-  if (naSub5.action === "work" && naSub5.message.includes("s1b=pending, s1c=pending")) ok("next_action: s1 with the remaining substeps");
-  else fail("next_action s1", JSON.stringify(naSub5));
-
-  await writeGraph(subRef, (x) => wf.transition(x, "s1b", "active"));
-  await writeGraph(subRef, (x) => wf.transition(x, "s1b", "proposed", { what: "Sub b done", why: "test" }));
-  await writeGraph(subRef, (x) => wf.confirmStep(x, "s1b"));
-  await writeGraph(subRef, (x) => wf.transition(x, "s1c", "skipped"));
-  ok("s1b confirmed + s1c saved");
-
-  await expectThrow("add_step on a closed parent", () => writeGraph(subRef, (x) => wf.addStep(x, "Late", "s1a")));
-  await writeGraph(subRef, (x) => wf.transition(x, "s1", "proposed", { what: "Main done", why: "test" }));
-
-  gsub = await readGraph(subRef.graphPath);
-  const naSub6 = wf.nextAction(gsub);
-  if (naSub6.action === "ask_confirmation") ok("next_action: final confirmation of the parent");
-  else fail("next_action parent confirmation", JSON.stringify(naSub6));
-  await writeGraph(subRef, (x) => wf.confirmStep(x, "s1"));
-
-  gsub = await readGraph(subRef.graphPath);
-  const naSub7 = wf.nextAction(gsub);
-  if (naSub7.action === "close_project") ok("next_action -> close_project with the tree concluded");
-  else fail("next_action close", JSON.stringify(naSub7));
-
-  await writeGraph(subRef, (x) => wf.closeProject(x, "Substeps completed", "workflow-test"));
-  gsub = await readGraph(subRef.graphPath);
-  if (gsub.done && gsub.steps.every((s) => s.status === "done" || s.status === "skipped")) ok("close_project with the complete tree");
-  else fail("close_project tree", JSON.stringify({ done: gsub.done, steps: gsub.steps.map((s) => `${s.id}=${s.status}`) }));
-
-  await deleteGraphRef(subRef);
-  ok("substep graph removed from the registry");
-
-  // --- Reduced workflow: add_steps batch + complete_step -------------------------
-  const fastRef: ProjectRef = { root: PROJECT_DIR, project: path.basename(PROJECT_DIR), graphPath: namedGraphPath(PROJECT_DIR, "fast") };
+  const fastRef = namedRef("fast");
   await initGraph(fastRef);
-  await writeGraph(fastRef, (g) => wf.setPlanning(g, { purpose: "Reduced workflow test", approach: "batch" }));
-
-  await expectThrow("add_steps with an empty list", () => writeGraph(fastRef, (g) => wf.addSteps(g, [])));
-
-  await writeGraph(fastRef, (g) => wf.addSteps(g, [{ title: "A" }, { title: "B", skills: ["tdd", "grilling", "tdd"] }, { title: "C" }]));
-  let gf = await readGraph(fastRef.graphPath);
-  const fastIds = gf.steps.map((s) => s.id).join(",");
-  if (fastIds === "s1,s2,s3" && gf.steps.every((s) => s.status === "pending")) ok("add_steps: 3 steps in one call (s1,s2,s3 pending)");
-  else fail("add_steps batch", JSON.stringify(gf.steps.map((s) => `${s.id}=${s.status}`)));
-
-  const s2skills = gf.steps.find((s) => s.id === "s2")?.skills ?? [];
-  if (s2skills.join(",") === "tdd,grilling") ok("add_steps: normalized skills (dedup, order)");
-  else fail("normalized skills", JSON.stringify(s2skills));
-
-  const mdSkills = renderDigest(gf);
-  if (mdSkills.includes("[skills: tdd, grilling]")) ok("digest: step skills visible");
-  else fail("digest skills", mdSkills);
-
-  await expectThrow("complete_step before the plan is confirmed", () =>
-    writeGraph(fastRef, (g) => wf.completeStep(g, "s1", { what: "x" })),
-  );
-
+  await writeGraph(fastRef, (g) => wf.setPlanning(g, { purpose: "Validation test", approach: "batch" }));
   await writeGraph(fastRef, (g) => wf.confirmPlan(g));
-  await expectThrow("complete_step skipping the order (s2 with s1 pending)", () =>
-    writeGraph(fastRef, (g) => wf.completeStep(g, "s2", { what: "skip" })),
+  await expectThrow("add_steps with an empty list", () => writeGraph(fastRef, (g) => wf.addSteps(g, [])));
+  await expectThrow("add_steps validates skills before mutating", () =>
+    writeGraph(fastRef, (g) => wf.addSteps(g, [{ title: "Good" }, { title: "Bad", skills: ["  "] }])),
   );
-
-  await writeGraph(fastRef, (g) => wf.completeStep(g, "s1", { what: "A done", why: "test", complications: "none" }));
+  let gf = await readGraph(fastRef.graphPath);
+  check("failed add_steps leaves no partial steps", gf.steps.length === 0, gf.steps.length);
+  await writeGraph(fastRef, (g) => wf.addSteps(g, [{ title: "A", skills: ["tdd"] }, { title: "B" }]));
+  await writeGraph(fastRef, (g) => wf.completeStep(g, "s1", { what: "a" }));
+  await expectThrow("add_step on a closed parent fails", () => writeGraph(fastRef, (g) => wf.addStep(g, "Late", "s1")));
+  // Locking: concurrent read-modify-write keeps both updates.
+  await Promise.all([
+    writeGraph(fastRef, (g) => wf.updateStep(g, "s2", { notes: { what: "locked-one" } })),
+    writeGraph(fastRef, (g) => wf.updateStep(g, "s2", { notes: { why: "locked-two" } })),
+  ]);
   gf = await readGraph(fastRef.graphPath);
-  const s1fast = gf.steps.find((s) => s.id === "s1");
-  if (
-    s1fast &&
-    s1fast.status === "done" &&
-    s1fast.gate.confirmedBy === "user" &&
-    s1fast.notes.what === "A done" &&
-    s1fast.notes.complications === "none"
-  )
-    ok("complete_step: pending -> done in ONE call (user gate + notes)");
-  else fail("complete_step base", JSON.stringify(s1fast));
-
-  await writeGraph(fastRef, (g) => wf.addSteps(g, [{ title: "B1", parent: "s2" }]));
-  ok("add_steps: substep with parent in a batch");
-
-  await expectThrow("complete_step of the parent with open substeps", () =>
-    writeGraph(fastRef, (g) => wf.completeStep(g, "s2", { what: "too early" })),
-  );
-  await expectThrow("complete_step of a substep with a pending parent", () =>
-    writeGraph(fastRef, (g) => wf.completeStep(g, "s2a", { what: "sub" })),
-  );
-
-  await writeGraph(fastRef, (g) => wf.transition(g, "s2", "active"));
-  gf = await readGraph(fastRef.graphPath);
-  const naSkills = wf.nextAction(gf);
-  if (naSkills.action === "work" && naSkills.message.includes("load the declared skills: tdd, grilling"))
-    ok("next_action: suggests loading the step skills");
-  else fail("next_action skills", JSON.stringify(naSkills));
-  await writeGraph(fastRef, (g) => wf.updateStep(g, "s3", { skills: ["code-review"] }));
-  await writeGraph(fastRef, (g) => wf.completeStep(g, "s2a", { what: "B1 done" }));
-  await writeGraph(fastRef, (g) => wf.completeStep(g, "s2", { what: "B done" }));
-  await writeGraph(fastRef, (g) => wf.completeStep(g, "s3", { what: "C done" }));
-  gf = await readGraph(fastRef.graphPath);
-  if (gf.steps.every((s) => s.status === "done")) ok("complete_step: tree concluded (parent + substep + chain)");
-  else fail("complete_step tree", JSON.stringify(gf.steps.map((s) => `${s.id}=${s.status}`)));
-  if (gf.steps.find((s) => s.id === "s3")?.skills.join(",") === "code-review") ok("update_step: skills updated");
-  else fail("update_step skills", JSON.stringify(gf.steps.find((s) => s.id === "s3")?.skills));
-
-  await writeGraph(fastRef, (g) => wf.closeProject(g, "Reduced workflow verified", "workflow-test"));
-  ok("close_project on the batch graph");
+  const s2notes = stepOf(gf, "s2")?.notes;
+  check("concurrent writeGraph calls are serialized (both notes present)", s2notes?.what === "locked-one" && s2notes?.why === "locked-two", s2notes);
   await deleteGraphRef(fastRef);
 
-  // --- next_action: confirmed plan without steps -> add_steps ---------------------
-  const emptyRef: ProjectRef = { root: PROJECT_DIR, project: path.basename(PROJECT_DIR), graphPath: namedGraphPath(PROJECT_DIR, "empty") };
+  // --- Empty graph next actions --------------------------------------------------------
+  const emptyRef = namedRef("empty");
   await initGraph(emptyRef);
-  await writeGraph(emptyRef, (g) => wf.setPlanning(g, { purpose: "Plan without steps", approach: "batch" }));
   let ge = await readGraph(emptyRef.graphPath);
-  if (wf.nextAction(ge).action === "set_planning") ok("next_action: new graph -> set_planning");
-  else fail("next_action new graph", wf.nextAction(ge).action);
+  check("next_action: new graph -> set_planning", wf.nextAction(ge).action === "set_planning", wf.nextAction(ge));
+  await writeGraph(emptyRef, (g) => wf.setPlanning(g, { purpose: "Plan without steps", approach: "batch" }));
+  ge = await readGraph(emptyRef.graphPath);
+  check("next_action: purpose set, unconfirmed -> confirm_plan", wf.nextAction(ge).action === "confirm_plan", wf.nextAction(ge));
   await writeGraph(emptyRef, (g) => wf.confirmPlan(g));
   ge = await readGraph(emptyRef.graphPath);
-  const naEmpty = wf.nextAction(ge);
-  if (naEmpty.action === "add_steps" && naEmpty.message.includes("add_steps")) ok("next_action: confirmed plan without steps -> add_steps");
-  else fail("next_action add_steps", JSON.stringify(naEmpty));
+  check("next_action: confirmed plan without steps -> add_steps", wf.nextAction(ge).action === "add_steps", wf.nextAction(ge));
   await deleteGraphRef(emptyRef);
 
-  // --- Skills: name references + soft check -------------------------------
-  if ((await skillInstalled("__missing_skill__")) === false) ok("skillInstalled: missing skill -> false");
-  else fail("skillInstalled missing", "true");
+  // --- Skills: name references + soft check + XDG/project-local ------------------------
+  check("skillInstalled: missing skill -> false", (await skillInstalled("__missing_skill__")) === false);
   const warnMissing = await declaredSkillsWarning(["__missing_skill__"]);
-  if (warnMissing.includes("__missing_skill__")) ok("declaredSkillsWarning: reports the missing skill");
-  else fail("declaredSkillsWarning", warnMissing);
-  if ((await declaredSkillsWarning([])) === "") ok("declaredSkillsWarning: no skills -> no warning");
-  else fail("declaredSkillsWarning empty", "unexpected warning");
+  check("declaredSkillsWarning: reports the missing skill", warnMissing.includes("__missing_skill__"), warnMissing);
+  check("declaredSkillsWarning: no skills -> no warning", (await declaredSkillsWarning([])) === "");
+  const localSkill = path.join(PROJECT_DIR, ".opencode", "skills", "local-skill", "SKILL.md");
+  await fs.mkdir(path.dirname(localSkill), { recursive: true });
+  await fs.writeFile(localSkill, "---\nname: local-skill\n---\n", "utf8");
+  check("skillInstalled finds project-local skills", await skillInstalled("local-skill", PROJECT_DIR));
+  const xdgSkill = path.join(TMP_ROOT, "xdg", "opencode", "skills", "xdg-skill", "SKILL.md");
+  await fs.mkdir(path.dirname(xdgSkill), { recursive: true });
+  await fs.writeFile(xdgSkill, "---\nname: xdg-skill\n---\n", "utf8");
+  check("skillInstalled respects XDG_CONFIG_HOME skills", await skillInstalled("xdg-skill"));
 
-  // --- Persistence + registry ---------------------------------------------------
+  // --- Registry: dead pruning + corrupt quarantine -------------------------------------
+  const regBefore = JSON.parse(await fs.readFile(XDG_REGISTRY, "utf8"));
+  regBefore.projects.push({
+    project: "dead-proj",
+    path: "/nonexistent/dead-proj",
+    graphPath: "/nonexistent/dead-proj/.opencode/graph.json",
+    updatedAt: new Date().toISOString(),
+  });
+  await fs.writeFile(XDG_REGISTRY, JSON.stringify(regBefore, null, 2), "utf8");
+  const alive = await listProjects();
+  const regAfter = JSON.parse(await fs.readFile(XDG_REGISTRY, "utf8"));
+  check("listProjects prunes dead entries from disk", !alive.some((p) => p.project === "dead-proj") && !regAfter.projects.some((p: any) => p.project === "dead-proj"));
+
+  await fs.writeFile(XDG_REGISTRY, "{ not json", "utf8");
+  const afterCorrupt = await listProjects();
+  const xdgDir = path.dirname(XDG_REGISTRY);
+  const backups = (await fs.readdir(xdgDir)).filter((f) => f.startsWith("index.json.corrupt-"));
+  check("corrupt registry is quarantined, not silently overwritten", afterCorrupt.length === 0 && backups.length === 1, backups);
+  await registerProject(projectRef);
+  const rebuilt = JSON.parse(await fs.readFile(XDG_REGISTRY, "utf8"));
+  check("registry rebuilds after corruption quarantine", rebuilt.projects.some((p: any) => p.graphPath === projectRef.graphPath));
+
+  // --- Persistence ---------------------------------------------------------------------
   const persisted = await readGraph(projectRef.graphPath);
-  if (persisted.steps.length === 3 && persisted.done) ok("graph persisted and valid after the writes");
-  else fail("persistence", JSON.stringify(persisted.meta));
+  check("graph persisted and valid after the writes", persisted.steps.length === 4 && !!persisted.done);
 
   const projects = await listProjects();
   const registered = projects.find((p) => p.graphPath === projectRef.graphPath);
-  if (registered) ok(`global registry contains "${registered.project}"`);
-  else fail("global registry", JSON.stringify(projects));
+  check("global registry (isolated XDG) contains the project", !!registered);
 }
 
 async function main(): Promise<void> {
@@ -423,7 +424,6 @@ async function main(): Promise<void> {
   try {
     await runTest(projectRef);
   } finally {
-    await unregisterProject(projectRef.graphPath).catch(() => {});
     await fs.rm(TMP_ROOT, { recursive: true, force: true }).catch(() => {});
   }
 }

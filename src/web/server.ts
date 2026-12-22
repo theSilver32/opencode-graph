@@ -69,11 +69,30 @@ function projectKey(req: express.Request): { name: string; graphId?: string } {
  * Resolve the graph requested by the browser: registry -> project root -> selection rule D12.
  * With a single graph in the folder the <graph> segment is optional; with several it is required.
  */
-async function resolveProject(name: string, graphId?: string): Promise<{ ref: ProjectRef; graph: Graph }> {
+async function resolveProject(name: string, graphId?: string, root?: string): Promise<{ ref: ProjectRef; graph: Graph }> {
   const projects = await listProjects();
-  const entry = projects.find((p) => p.project === name);
-  if (!entry) throw new HttpError(404, `Project "${name}" is not in the registry.`);
-  const refs = await listGraphRefs(entry.path);
+  const matchingPaths = [
+    ...new Set(
+      projects
+        .filter((p) => p.project === name && (root === undefined || p.path === root))
+        .map((p) => p.path),
+    ),
+  ];
+  if (matchingPaths.length === 0) {
+    throw new HttpError(
+      404,
+      root === undefined
+        ? `Project "${name}" is not in the registry.`
+        : `Project "${name}" at ${root} is not in the registry.`,
+    );
+  }
+  if (matchingPaths.length > 1) {
+    throw new HttpError(
+      409,
+      `Multiple projects are named "${name}": ${matchingPaths.join(", ")}. Pass ?path=<project path> to select one.`,
+    );
+  }
+  const refs = await listGraphRefs(matchingPaths[0]);
   const ref = await resolveSelection(refs, graphId);
   const graph = await readGraph(ref.graphPath); // may throw GraphError (corrupt/missing file)
   return { ref, graph };
@@ -96,9 +115,14 @@ app.get("/api/projects", handle(async (_req, res) => {
   res.json({ projects: out });
 }));
 
+function requestRoot(req: express.Request): string | undefined {
+  const raw = req.query.path;
+  return typeof raw === "string" && raw !== "" ? raw : undefined;
+}
+
 const projectHandler = handle(async (req, res) => {
   const { name, graphId } = projectKey(req);
-  const { ref, graph } = await resolveProject(name, graphId);
+  const { ref, graph } = await resolveProject(name, graphId, requestRoot(req));
   res.json({ project: graph.meta.project, graphId: graphIdFromPath(ref.graphPath), path: ref.root, updatedAt: graph.meta.updatedAt, nextAction: nextAction(graph), graph });
 });
 app.get("/api/project/:name", projectHandler);
@@ -106,7 +130,7 @@ app.get("/api/project/:name/:graphId", projectHandler);
 
 const digestHandler = handle(async (req, res) => {
   const { name, graphId } = projectKey(req);
-  const { ref, graph } = await resolveProject(name, graphId);
+  const { ref, graph } = await resolveProject(name, graphId, requestRoot(req));
   res.type("text/markdown; charset=utf-8").send(renderDigest(graph, graphIdFromPath(ref.graphPath)));
 });
 app.get("/api/digest/:name", digestHandler);
@@ -114,7 +138,7 @@ app.get("/api/digest/:name/:graphId", digestHandler);
 
 const exportHandler = handle(async (req, res) => {
   const { name, graphId } = projectKey(req);
-  const { ref, graph } = await resolveProject(name, graphId);
+  const { ref, graph } = await resolveProject(name, graphId, requestRoot(req));
   const gid = graphIdFromPath(ref.graphPath);
   // the main graph keeps the classic name; named graphs qualify it
   const filename = gid === "graph" ? "planning.md" : `planning-${gid}.md`;

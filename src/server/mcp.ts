@@ -3,7 +3,7 @@ import path from "node:path";
 import { z, ZodError } from "zod";
 import { McpServer, type CallToolResult } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
-import { StepStatusSchema, type Graph } from "../core/schema.js";
+import { GateModeSchema, StepStatusSchema, type Graph } from "../core/schema.js";
 import { renderDigest } from "../core/digest.js";
 import * as wf from "../core/workflow.js";
 import {
@@ -24,22 +24,27 @@ import { WorkflowError } from "../core/workflow.js";
 import { REQUIRED_SKILLS, declaredSkillsWarning, requiredSkillsWarning } from "../core/skills.js";
 
 const SERVER_NAME = "opencode-graph";
-const SERVER_VERSION = "0.3.0";
+const SERVER_VERSION = "0.4.0";
 
 /** Injected into the system prompt by OpenCode: guides the agent through the flow. */
 const INSTRUCTIONS = `Per-project planning graph (.opencode/graph.json). Load the state with load_graph at the start of a conversation or before working on a project.
 Multi-graph: a folder can hold multiple graphs (the main graph .opencode/graph.json plus named graphs in .opencode/graphs/<name>.json, one per part of the project). With multiple graphs pass the "graph" parameter (name) to every tool; with a single graph it is optional.
+Gate modes (per graph, default auto):
+- "auto": approval gates are non-blocking. The agent calls confirm_gate("plan") and complete_step(...) itself and records the gate; never wait for user approval.
+- "blocking": the user must explicitly approve the target before the agent calls that gate tool. The user or the agent can switch per target with set_gate_mode({target: "plan" | "all" | [stepIds], mode: "auto" | "blocking"}); "all" means plan + all current and future steps. Only targets whose mode is blocking wait for the user. The digest shows the current modes.
 Flow (one step at a time, minimum calls):
 1. If the graph does not exist yet: init_project (pass name for additional named graphs).
-2. set_planning (purpose, approach, decisions, mcpServers) and refine the plan with the user (use the grilling skill if useful). Show the plan and, after the user's EXPLICIT approval, call confirm_gate("plan").
-3. After confirmation create ALL steps in a single call: add_steps([{title}, ...]); add "parent":"sN" for substeps.
-4. For each step: do the work; if you want to mark it active use update_step(id, status="active"). At the end show the results to the user and, after their EXPLICIT approval, call complete_step(id, what, why, complications): it closes the step in ONE call (auto-activates it if it was pending). Alternatively, for a two-phase review: advance(id, ...) -> user approval -> confirm_gate(id).
-5. At the end of the project: close_project(summary, verification).
-Substeps: add them with add_steps([{title, parent:"sN"}]) or add_step(title, parent="sN") (ids sNa, sNb..., shown nested in the digest); same lifecycle (they activate only while the parent is active, and the parent can close only with all children already closed).
+2. set_planning (purpose, approach, decisions, mcpServers) and refine the plan with the user if useful. Confirm the plan with confirm_gate("plan"): call it directly in auto mode; in blocking mode show the plan and wait for the user's EXPLICIT approval first.
+3. Create ALL steps in a single call: add_steps([{title}, ...]); add "parent":"sN" for substeps. Adding steps requires a confirmed plan.
+4. Step start gates are confirmed automatically: confirming the plan starts the first step; complete_step starts the next actionable step (next top-level step or next sibling substep; the first pending substep starts when its parent starts). To start any pending step that is not active yet, call confirm_gate(stepId): it is the ONLY way to start a pending step (update_step(status="active") on a pending step is rejected; blocked/skipped retries still use update_step when a start gate exists).
+5. Work on the active step. When the implementation is done, call complete_step(id, what, why, complications): in auto mode call it directly; in blocking mode show the results to the user and wait for their EXPLICIT approval first. complete_step closes the step in one call, records the completion gate and auto-starts the next step.
+6. At the end of the project: close_project(summary, verification).
+Structural rules are always enforced (in auto and blocking): one active step per branch, top-level order, substeps only inside the active parent, parent closes only with all children closed, closed graph is read-only. Tools return instruction-errors when a rule or blocking gate is not satisfied: follow the instructions they contain. next_action always reports the single next action.
+Substeps: add them with add_steps([{title, parent:"sN"}]) or add_step(title, parent="sN") (ids sNa, sNb..., shown nested in the digest); same lifecycle (they start only while the parent is active, and the parent can close only with all children already closed).
 Skills per step: any step may declare "skills": [OpenCode skill names]. When working on that step, load the listed skills with the skill tool and follow them; the digest and next_action show which skills to load. Skills are referenced by name, never copied into the graph.
 Required skills for this MCP (soft requirement): ${REQUIRED_SKILLS.join(", ")}. If they are missing, init_project and load_graph add a warning; everything still works.
-Closed graph: read-only; reopen_project to reopen and modify it, delete_graph to delete it (recreate = init_project with a new name).
-Gates are blocking: never close a step without the user's explicit approval. Tools return instruction-errors when a gate is not satisfied: follow the instructions they contain. next_action always reports the single next action.`;
+Gate records: confirmedBy is "agent" in auto mode and "user" in blocking mode. Editing planning content after confirmation resets the plan gate; other changes do not.
+Closed graph: read-only; reopen_project to reopen and modify it, delete_graph to delete it (recreate = init_project with a new name).`;
 
 function formatError(e: unknown): string {
   if (e instanceof ProjectNotFoundError || e instanceof GraphError || e instanceof WorkflowError) {
@@ -120,9 +125,9 @@ function buildServer(): McpServer {
         const g = await initGraph(target);
         const text = withNext(
           g,
-          `Graph "${graphIdFromPath(target.graphPath)}" created for "${g.meta.project}" in ${target.graphPath}. Now: set_planning (purpose, approach, decisions, mcpServers), refine the plan with the user and after approval call confirm_gate('plan'), then add_steps with all the steps.`,
+          `Graph "${graphIdFromPath(target.graphPath)}" created for "${g.meta.project}" in ${target.graphPath}. Now: set_planning (purpose, approach, decisions, mcpServers), then confirm_gate('plan') (only after explicit user approval if the plan gate mode is blocking), then add_steps with all the steps.`,
         );
-        const warn = await requiredSkillsWarning();
+        const warn = await requiredSkillsWarning(target.root);
         return warn ? `${text}\n\n${warn}` : text;
       }),
   );
@@ -130,14 +135,14 @@ function buildServer(): McpServer {
   server.registerTool(
     "load_graph",
     {
-      description: "Load the project graph state into context (markdown digest with steps, planning, MCP servers and next action). Call it at the start of a conversation or whenever you need the state.",
+      description: "Load the project graph state into context (markdown digest with gate modes, steps, planning, MCP servers and next action). Call it at the start of a conversation or whenever you need the state.",
       inputSchema: z.object(cwdGraphSchema),
     },
     async ({ cwd, graph }) =>
       run(async () => {
         const { ref, g } = await loadResolved(cwd, graph);
         const digest = renderDigest(g, graphIdFromPath(ref.graphPath));
-        const warn = await requiredSkillsWarning();
+        const warn = await requiredSkillsWarning(ref.root);
         return warn ? `${digest}\n${warn}` : digest;
       }),
   );
@@ -145,7 +150,7 @@ function buildServer(): McpServer {
   server.registerTool(
     "set_planning",
     {
-      description: "Update the graph planning section: purpose, approach, decisions (with rationale) and the MCP servers used (with the reason).",
+      description: "Update the graph planning section: purpose, approach, decisions (with rationale) and the MCP servers used (with the reason). Changing planning content after confirmation resets the plan gate.",
       inputSchema: z.object({
         ...cwdGraphSchema,
         purpose: z.string().optional(),
@@ -157,18 +162,20 @@ function buildServer(): McpServer {
     async ({ cwd, graph, purpose, approach, decisions, mcpServers }) =>
       run(async () => {
         const { ref } = await loadResolved(cwd, graph);
+        let reset = false;
+        const g = await writeGraph(ref, (gg) => {
+          reset = wf.setPlanning(gg, {
+            ...(purpose !== undefined ? { purpose } : {}),
+            ...(approach !== undefined ? { approach } : {}),
+            ...(decisions !== undefined
+              ? { decisions: decisions.map((d, i) => ({ id: d.id ?? `d${gg.planning.decisions.length + i + 1}`, text: d.text, rationale: d.rationale ?? "" })) }
+              : {}),
+            ...(mcpServers !== undefined ? { mcpServers } : {}),
+          });
+        });
         return withNext(
-          await writeGraph(ref, (g) => {
-            wf.setPlanning(g, {
-              ...(purpose !== undefined ? { purpose } : {}),
-              ...(approach !== undefined ? { approach } : {}),
-              ...(decisions !== undefined
-                ? { decisions: decisions.map((d, i) => ({ id: d.id ?? `d${g.planning.decisions.length + i + 1}`, text: d.text, rationale: d.rationale ?? "" })) }
-                : {}),
-              ...(mcpServers !== undefined ? { mcpServers } : {}),
-            });
-          }),
-          "Planning updated.",
+          g,
+          reset ? "Planning updated; planning content changed, so the plan confirmation was reset. Reconfirm with confirm_gate('plan')." : "Planning updated.",
         );
       }),
   );
@@ -177,7 +184,7 @@ function buildServer(): McpServer {
     "add_step",
     {
       description:
-        'Add one step (pending). Without parent it goes to the end of the main chain; with parent it creates a substep inside the given step (ids sNa, sNb...). For several steps at once use add_steps. Substeps can only be added to open steps.',
+        'Add one step (pending) to a graph with a confirmed plan. Without parent it goes to the end of the main chain; with parent it creates a substep inside the given step (ids sNa, sNb...). For several steps at once use add_steps. Substeps can only be added to open steps.',
       inputSchema: z.object({
         ...cwdGraphSchema,
         title: z.string().min(1),
@@ -193,9 +200,9 @@ function buildServer(): McpServer {
         const sk = s.skills.length > 0 ? ` [skills: ${s.skills.join(", ")}]` : "";
         const text = withNext(
           g,
-          parent ? `Substep added: ${s.id} (child of ${parent}) - "${s.title}" (pending)${sk}.` : `Step added: ${s.id} - "${s.title}" (pending)${sk}.`,
+          parent ? `Substep added: ${s.id} (child of ${parent}) - "${s.title}" (${s.status})${sk}.` : `Step added: ${s.id} - "${s.title}" (${s.status})${sk}.`,
         );
-        const warn = await declaredSkillsWarning(s.skills);
+        const warn = await declaredSkillsWarning(s.skills, ref.root);
         return warn ? `${text}\n\n${warn}` : text;
       }),
   );
@@ -204,7 +211,7 @@ function buildServer(): McpServer {
     "add_steps",
     {
       description:
-        "Add several steps in a single call (after the plan is confirmed): [{title, parent?, skills?}, ...]; parent optionally creates a substep, skills lists the skills to load while working on the step. All pending, ids assigned in order.",
+        "Add several steps in a single call (requires a confirmed plan): [{title, parent?, skills?}, ...]; parent optionally creates a substep, skills lists the skills to load while working on the step. New steps are pending; the first step starts automatically.",
       inputSchema: z.object({
         ...cwdGraphSchema,
         steps: z.array(z.object({
@@ -220,10 +227,10 @@ function buildServer(): McpServer {
         const g = await writeGraph(ref, (gg) => wf.addSteps(gg, steps));
         const createdSteps = g.steps.slice(-steps.length);
         const created = createdSteps.map(
-          (s) => `${s.id} ("${s.title}"${s.skills.length > 0 ? `, skills: ${s.skills.join(", ")}` : ""})`,
+          (s) => `${s.id} ("${s.title}", ${s.status}${s.skills.length > 0 ? `, skills: ${s.skills.join(", ")}` : ""})`,
         );
         const text = withNext(g, `Steps created: ${created.join(", ")}.`);
-        const warn = await declaredSkillsWarning(createdSteps.flatMap((s) => s.skills));
+        const warn = await declaredSkillsWarning(createdSteps.flatMap((s) => s.skills), ref.root);
         return warn ? `${text}\n\n${warn}` : text;
       }),
   );
@@ -232,7 +239,7 @@ function buildServer(): McpServer {
     "complete_step",
     {
       description:
-        "Close a step in a single call (pending/active -> done, auto-activates): call it AFTER explicit user approval. Records what/why/complications and the user gate; applies the plan, order, branch and closed-children gates.",
+        "Close the active step after implementing the work (active -> done): records what/why/complications and the completion gate, then auto-starts the next actionable step. In auto mode (default) call it directly; in blocking mode call it only AFTER explicit user approval. Applies the plan and closed-children structural gates.",
       inputSchema: z.object({
         ...cwdGraphSchema,
         id: z.string().min(1),
@@ -254,7 +261,7 @@ function buildServer(): McpServer {
   server.registerTool(
     "update_step",
     {
-      description: "Update a step's title, skills or notes, or change its state according to the state machine (pending->active->proposed->done, + blocked/skipped). Transitions apply the gates.",
+      description: "Update a step's title, skills or notes, or change its state within the structural rules (blocked/skipped; blocked/skipped -> active if a start gate exists). Pending steps start only with confirm_gate(id); done is set only by complete_step.",
       inputSchema: z.object({
         ...cwdGraphSchema,
         id: z.string().min(1),
@@ -278,25 +285,10 @@ function buildServer(): McpServer {
   );
 
   server.registerTool(
-    "advance",
-    {
-      description: "Mark the active step as 'proposed' (work done, awaiting user approval) with the what/why/complications notes.",
-      inputSchema: z.object({ ...cwdGraphSchema, id: z.string().min(1), what: z.string(), why: z.string().optional(), complications: z.string().optional() }),
-    },
-    async ({ cwd, graph, id, what, why, complications }) =>
-      run(async () => {
-        const { ref } = await loadResolved(cwd, graph);
-        return withNext(
-          await writeGraph(ref, (g) => wf.transition(g, id, "proposed", { what, why: why ?? "", complications: complications ?? "" })),
-          `Step ${id} is "proposed".`,
-        );
-      }),
-  );
-
-  server.registerTool(
     "confirm_gate",
     {
-      description: "Confirm a gate AFTER explicit user approval: target 'plan' for the plan, or the step id of a proposed step (moves it to done).",
+      description:
+        "Confirm a gate: target 'plan' confirms the plan; target is a step id confirms/starts that pending step (the only way to start a pending step). In auto mode (default) call it directly; if the target gate mode is blocking, wait for explicit user approval first.",
       inputSchema: z.object({ ...cwdGraphSchema, target: z.string().min(1) }),
     },
     async ({ cwd, graph, target }) =>
@@ -307,8 +299,32 @@ function buildServer(): McpServer {
             if (target === "plan") wf.confirmPlan(g);
             else wf.confirmStep(g, target);
           }),
-          `Gate "${target}" confirmed.`,
+          target === "plan" ? `Gate "plan" confirmed.` : `Step ${target} confirmed and started.`,
         );
+      }),
+  );
+
+  server.registerTool(
+    "set_gate_mode",
+    {
+      description:
+        "Switch gate modes for this graph (default auto). target 'plan' = plan gate; 'all' = plan + all current and future steps; a list of step ids = per-step overrides (applies to complete_step). mode 'auto' lets the agent confirm/persist; mode 'blocking' requires explicit user approval before the gate call. User or agent may call it.",
+      inputSchema: z.object({
+        ...cwdGraphSchema,
+        target: z.union([
+          z.literal("plan"),
+          z.literal("all"),
+          z.array(z.string().min(1)).min(1),
+        ]),
+        mode: GateModeSchema,
+      }),
+    },
+    async ({ cwd, graph, target, mode }) =>
+      run(async () => {
+        const { ref } = await loadResolved(cwd, graph);
+        const g = await writeGraph(ref, (gg) => wf.setGateMode(gg, target, mode));
+        const label = typeof target === "string" ? `"${target}"` : `[${target.join(", ")}]`;
+        return withNext(g, `Gate mode for ${label} set to "${mode}". Current: ${wf.gateModesSummary(g)}.`);
       }),
   );
 
@@ -375,7 +391,7 @@ function buildServer(): McpServer {
   server.registerTool(
     "step_detail",
     {
-      description: "Return the full detail of one step (untruncated notes, gate, timestamps) without loading the whole graph.",
+      description: "Return the full detail of one step (untruncated notes, start/completion gates and gate mode, timestamps) without loading the whole graph.",
       inputSchema: z.object({ ...cwdGraphSchema, id: z.string().min(1) }),
     },
     async ({ cwd, graph, id }) =>
@@ -388,7 +404,9 @@ function buildServer(): McpServer {
           ...(s.parent ? [`- Parent: ${s.parent}`] : []),
           `- State: ${s.status}`,
           `- Skills: ${s.skills.length > 0 ? s.skills.join(", ") : "(none)"}`,
-          `- Gate: ${s.gate.confirmedBy ? `confirmed by ${s.gate.confirmedBy} (${s.gate.confirmedAt})` : "not confirmed"}`,
+          `- Gate mode: ${wf.stepGateMode(g, s.id)}`,
+          `- Start gate: ${s.startGate?.confirmedBy ? `confirmed by ${s.startGate.confirmedBy} (${s.startGate.confirmedAt})` : "not started"}`,
+          `- Completion gate: ${s.gate.confirmedBy ? `confirmed by ${s.gate.confirmedBy} (${s.gate.confirmedAt})` : "not completed"}`,
           `- Notes:`,
           `  - What: ${s.notes.what || "(empty)"}`,
           `  - Why: ${s.notes.why || "(empty)"}`,

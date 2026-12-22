@@ -5,22 +5,31 @@ export const GRAPH_VERSION = 1 as const;
 
 // --- States and gates ---------------------------------------------------------
 
-export const StepStatusSchema = z.enum([
-  "pending",
-  "active",
-  "proposed",
-  "done",
-  "blocked",
-  "skipped",
-]);
+export const StepStatusSchema = z.enum(["pending", "active", "done", "blocked", "skipped"]);
 export type StepStatus = z.infer<typeof StepStatusSchema>;
 
-/** Confirmation gate: a gate is satisfied only when confirmed by the user. */
+/** Who confirmed a gate: an explicit user approval or the autonomous agent. */
+export const GateActorSchema = z.enum(["user", "agent"]);
+export type GateActor = z.infer<typeof GateActorSchema>;
+
+/** Gate record: satisfied/null plus who confirmed it and when. */
 export const GateSchema = z.object({
-  confirmedBy: z.enum(["user"]).nullable(),
+  confirmedBy: GateActorSchema.nullable(),
   confirmedAt: z.string().datetime().nullable(),
 });
 export type Gate = z.infer<typeof GateSchema>;
+
+/** Per-target gate mode: auto (agent confirms/persists) or blocking (user approval). */
+export const GateModeSchema = z.enum(["auto", "blocking"]);
+export type GateMode = z.infer<typeof GateModeSchema>;
+
+/** Per-graph gate modes; missing fields default to "auto". */
+export const GateModesSchema = z.object({
+  plan: GateModeSchema.optional(),
+  steps: GateModeSchema.optional(),
+  overrides: z.record(z.string(), GateModeSchema).optional(),
+});
+export type GateModes = z.infer<typeof GateModesSchema>;
 
 // --- Step (Execution section) ---------------------------------------------------
 
@@ -37,7 +46,10 @@ export const StepSchema = z.object({
   parent: z.string().min(1).optional(),
   title: z.string().min(1),
   status: StepStatusSchema,
+  /** Completion sign-off gate (set by complete_step). */
   gate: GateSchema,
+  /** Pre-work start gate (set when the step is confirmed/started). */
+  startGate: GateSchema.optional(),
   notes: NotesSchema,
   /** Skills to load (by name) while working on this step. */
   skills: z.array(z.string().min(1)).default([]),
@@ -64,8 +76,8 @@ export const PlanningSchema = z.object({
   approach: z.string(),
   decisions: z.array(DecisionSchema),
   mcpServers: z.array(McpUsedSchema),
-  /** Plan confirmation gate: satisfied only when confirmed by the user. */
-  confirmedBy: z.enum(["user"]).nullable(),
+  /** Plan confirmation gate: satisfied by the user or the agent depending on the mode. */
+  confirmedBy: GateActorSchema.nullable(),
   confirmedAt: z.string().datetime().nullable(),
 });
 export type Planning = z.infer<typeof PlanningSchema>;
@@ -105,6 +117,8 @@ export const GraphSchema = z.object({
     updatedAt: z.string().datetime(),
   }),
   planning: PlanningSchema,
+  /** Optional for old graphs: missing fields mean "auto". */
+  gateModes: GateModesSchema.optional(),
   steps: z.array(StepSchema),
   done: DoneSchema.nullable(),
   /** Previous closures after reopenings (chronological, oldest first). */
@@ -127,6 +141,7 @@ export function createEmptyGraph(project: string): Graph {
       confirmedBy: null,
       confirmedAt: null,
     },
+    gateModes: { plan: "auto", steps: "auto", overrides: {} },
     steps: [],
     done: null,
     archive: [],

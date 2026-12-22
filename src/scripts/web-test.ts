@@ -1,10 +1,11 @@
 /**
- * Web server check (step 5 + multi-graph):
- * 1. create temporary projects with realistic graphs (in the global registry),
- *    including a project with TWO graphs and one with a single graph,
+ * Web server check:
+ * 1. create temporary projects with realistic graphs (isolated registry),
+ *    including a project with TWO graphs, a single-graph project, and two
+ *    projects sharing the same folder name in different paths,
  * 2. start dist/web/server.js on an ephemeral port,
- * 3. check all endpoints + the static assets,
- * 4. cleanup (registry + temp dir).
+ * 3. check all endpoints (?path disambiguation, 409 collision) + static assets,
+ * 4. cleanup (temp dir, isolated XDG registry).
  */
 import { spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
@@ -14,8 +15,8 @@ import { fileURLToPath } from "node:url";
 import {
   initGraph,
   namedGraphPath,
-  registerProject,
   readGraph,
+  registerProject,
   unregisterProject,
   writeGraph,
   type ProjectRef,
@@ -25,8 +26,12 @@ import * as wf from "../core/workflow.js";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_PATH = path.join(here, "..", "web", "server.js");
 const TMP_ROOT = path.join(os.tmpdir(), "opencode", "web-test");
+const XDG_ROOT = path.join(TMP_ROOT, "xdg");
+process.env.XDG_CONFIG_HOME = XDG_ROOT;
 const PROJECT_DIR = path.join(TMP_ROOT, "web-test-proj");
 const SINGLE_DIR = path.join(TMP_ROOT, "web-test-single");
+const DUP_A = path.join(TMP_ROOT, "dup-a", "same-proj");
+const DUP_B = path.join(TMP_ROOT, "dup-b", "same-proj");
 const PORT = 20000 + Math.floor(Math.random() * 20000);
 const BASE = `http://127.0.0.1:${PORT}`;
 
@@ -61,16 +66,12 @@ async function main(): Promise<void> {
       decisions: [{ id: "d1", text: "Use fetch in the test", rationale: "endpoint verification" }],
       mcpServers: [{ name: "context7", why: "docs" }],
     });
-    wf.addStep(g, "Completed step");
-    wf.addStep(g, "Proposed step");
+    wf.confirmPlan(g);
+    wf.addSteps(g, [{ title: "Completed step" }, { title: "Active step" }]);
   });
   await writeGraph(ref, (g) => {
-    wf.confirmPlan(g);
-    wf.transition(g, "s1", "active");
-    wf.transition(g, "s1", "proposed", { what: "Work done", why: "test", complications: "" });
-    wf.confirmStep(g, "s1");
-    wf.transition(g, "s2", "active");
-    wf.addStep(g, "Substep", "s2"); // s2a: child of the active step
+    wf.completeStep(g, "s1", { what: "Work done", why: "test", complications: "" });
+    wf.addStep(g, "Substep", "s2"); // s2a: child of the active step, auto-started
   });
 
   // second graph in the same folder (named)
@@ -88,12 +89,22 @@ async function main(): Promise<void> {
   await initGraph(singleRef);
   await registerProject(singleRef);
 
+  // two projects with the same folder name in different paths (collision)
+  const dupRefs: ProjectRef[] = [];
+  for (const dir of [DUP_A, DUP_B]) {
+    await fs.mkdir(dir, { recursive: true });
+    const r: ProjectRef = { root: dir, project: path.basename(dir), graphPath: path.join(dir, ".opencode", "graph.json") };
+    await initGraph(r);
+    await registerProject(r);
+    dupRefs.push(r);
+  }
+
   const seedGraph = await readGraph(ref.graphPath);
-  ok(`seed projects created (${seedGraph.steps.length} steps in the main graph + 1 named graph)`);
+  ok(`seed projects created (${seedGraph.steps.length} steps in the main graph + 1 named graph + 2 duplicate-name projects)`);
 
   // --- Start the server ------------------------------------------------------------
   const proc = spawn(process.execPath, [SERVER_PATH], {
-    env: { ...process.env, PORT: String(PORT) },
+    env: { ...process.env, PORT: String(PORT), XDG_CONFIG_HOME: XDG_ROOT },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let serverOut = "";
@@ -124,7 +135,10 @@ async function main(): Promise<void> {
       "main graph entry (open, 3 steps including the substep)",
       JSON.stringify(seedEntries),
     );
+    await check(seedEntries.every((p: any) => p.path === PROJECT_DIR), "entries expose the project path for disambiguation", seedEntries.map((p: any) => p.path));
     await check(seedEntries.some((p: any) => p.graphId === "part-b"), "named graph entry");
+    const dupEntries = (projectsBody.projects ?? []).filter((p: any) => p.project === "same-proj");
+    await check(dupEntries.length === 2 && new Set(dupEntries.map((p: any) => p.path)).size === 2, "duplicate-name projects listed separately by path", dupEntries);
 
     // --- /api/project/:name — selection -----------------------------------------
     const ambRes = await fetch(`${BASE}/api/project/${encodeURIComponent(ref.project)}`);
@@ -138,7 +152,8 @@ async function main(): Promise<void> {
     await check(projBody.graph?.steps?.length === 3 && projBody.graphId === "graph", "main graph returned with 3 steps", projBody.graph ? `steps=${projBody.graph.steps.length}` : "n/a");
     const s2a = (projBody.graph?.steps ?? []).find((s: any) => s.id === "s2a");
     await check(s2a?.parent === "s2", "substep exposed by the API with parent=s2", JSON.stringify(projBody.graph?.steps));
-    await check(projBody.nextAction?.action === "work" || projBody.nextAction?.action === "ask_confirmation", `consistent nextAction (${projBody.nextAction?.action})`);
+    await check(s2a?.startGate?.confirmedBy === "agent", "substep auto-started with an agent start gate", s2a?.startGate);
+    await check(projBody.nextAction?.action === "work" && String(projBody.nextAction?.message).includes("s2a"), `consistent nextAction (${projBody.nextAction?.action})`, projBody.nextAction);
 
     const namedRes = await fetch(`${BASE}/api/project/${encodeURIComponent(ref.project)}/${encodeURIComponent("part-b")}`);
     await check(namedRes.status === 200, "GET /api/project/:name/part-b -> 200", namedRes.status);
@@ -150,6 +165,24 @@ async function main(): Promise<void> {
     const missingRes = await fetch(`${BASE}/api/project/does-not-exist-xyz`);
     await check(missingRes.status === 404, "GET /api/project/missing -> 404", missingRes.status);
 
+    // --- Same-basename projects: 409 without ?path, disambiguated with ?path -------
+    const dupAmbRes = await fetch(`${BASE}/api/project/same-proj`);
+    const dupAmbBody: any = await dupAmbRes.json();
+    await check(dupAmbRes.status === 409, "same-name projects without ?path -> 409 (collision)", dupAmbRes.status);
+    await check(
+      String(dupAmbBody.error ?? "").includes(DUP_A) && String(dupAmbBody.error ?? "").includes(DUP_B),
+      "collision error lists both candidate paths",
+      dupAmbBody.error,
+    );
+    const dupARes = await fetch(`${BASE}/api/project/same-proj?path=${encodeURIComponent(DUP_A)}`);
+    const dupABody: any = await dupARes.json();
+    await check(dupARes.ok && dupABody.path === DUP_A, "same-name project with ?path=<A> -> 200 and the right path", { status: dupARes.status, path: dupABody.path });
+    const dupBDigestRes = await fetch(`${BASE}/api/digest/same-proj/graph?path=${encodeURIComponent(DUP_B)}`);
+    const dupBDigest = await dupBDigestRes.text();
+    await check(dupBDigestRes.ok && dupBDigest.includes("# Graph: same-proj / graph"), "digest supports ?path disambiguation", { status: dupBDigestRes.status, head: dupBDigest.slice(0, 80) });
+    const dupWrongRes = await fetch(`${BASE}/api/project/same-proj?path=${encodeURIComponent("/no/such/path")}`);
+    await check(dupWrongRes.status === 404, "same-name project with an unknown ?path -> 404", dupWrongRes.status);
+
     // --- /api/digest --------------------------------------------------------------
     const digestRes = await fetch(`${BASE}/api/digest/${encodeURIComponent(ref.project)}/${encodeURIComponent("part-b")}`);
     const digestText = await digestRes.text();
@@ -158,7 +191,8 @@ async function main(): Promise<void> {
 
     const digestMainRes = await fetch(`${BASE}/api/digest/${encodeURIComponent(ref.project)}/${encodeURIComponent("graph")}`);
     const digestMain = await digestMainRes.text();
-    await check(digestMainRes.ok && digestMain.includes("  - [ ] s2a — Substep"), "main graph digest -> substep nested under its parent");
+    await check(digestMainRes.ok && digestMain.includes("  - [*] s2a — Substep"), "main graph digest -> substep nested under its parent");
+    await check(digestMain.includes("Gates: plan=auto, steps=auto"), "main graph digest -> gate modes line");
 
     // --- /api/export ----------------------------------------------------------------
     const exportRes = await fetch(`${BASE}/api/export/${encodeURIComponent(ref.project)}/${encodeURIComponent("graph")}`);
@@ -166,6 +200,7 @@ async function main(): Promise<void> {
     await check(exportRes.ok, "GET /api/export/:name/graph -> 200");
     await check((exportRes.headers.get("content-disposition") ?? "").includes('filename="planning.md"'), "main graph export with filename planning.md", exportRes.headers.get("content-disposition"));
     await check(exportText.includes("## Planning") && exportText.includes("## Execution"), "planning.md export with AGENTS.md sections");
+    await check(exportText.includes("**Gate modes:** plan=auto, steps=auto"), "planning.md export -> gate modes");
 
     const exportNamedRes = await fetch(`${BASE}/api/export/${encodeURIComponent(ref.project)}/${encodeURIComponent("part-b")}`);
     await check((exportNamedRes.headers.get("content-disposition") ?? "").includes("planning-part-b.md"), "named graph export with qualified filename", exportNamedRes.headers.get("content-disposition"));
@@ -183,6 +218,7 @@ async function main(): Promise<void> {
     const jsRes = await fetch(`${BASE}/app.js`);
     const jsText = await jsRes.text();
     await check(jsRes.ok && jsText.includes("diagram-world") && !jsText.includes("digest-pre") && !jsText.includes("digest-view"), "app.js: canvas present, no digest-view/pre leftovers");
+    await check(jsText.includes("?path=") && jsText.includes("stepMode"), "app.js: path disambiguation and gate mode display present");
 
     // --- Generic error (graph missing from the registry but valid name) ---------------
     const badNameRes = await fetch(`${BASE}/api/project/${encodeURIComponent("missing-project-abc")}`);
@@ -192,6 +228,7 @@ async function main(): Promise<void> {
     await unregisterProject(ref.graphPath).catch(() => {});
     await unregisterProject(namedRef.graphPath).catch(() => {});
     await unregisterProject(singleRef.graphPath).catch(() => {});
+    for (const r of dupRefs) await unregisterProject(r.graphPath).catch(() => {});
     await fs.rm(TMP_ROOT, { recursive: true, force: true }).catch(() => {});
     if (serverErr.trim()) console.error("server stderr:", serverErr.slice(0, 2000));
   }

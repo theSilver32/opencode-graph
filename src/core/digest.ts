@@ -1,5 +1,5 @@
 import type { Graph, Step, StepStatus } from "./schema.js";
-import { nextAction } from "./workflow.js";
+import { gateModesSummary, nextAction, planGateMode } from "./workflow.js";
 
 /**
  * Compact markdown digest of the graph: this is what the agent loads into
@@ -10,7 +10,6 @@ import { nextAction } from "./workflow.js";
 const STATUS_MARK: Record<StepStatus, string> = {
   pending: "[ ]",
   active: "[*]",
-  proposed: "[?]",
   done: "[x]",
   blocked: "[!]",
   skipped: "[-]",
@@ -23,11 +22,12 @@ function truncate(s: string, max = 80): string {
 
 /** Step line + recursive children (two spaces of indentation per level). */
 function stepTreeLines(g: Graph, s: Step, depth: number): string[] {
-  const gateNote = s.gate.confirmedBy ? ` [confirmed by ${s.gate.confirmedBy}]` : "";
+  const startNote = s.startGate?.confirmedBy ? ` [start: ${s.startGate.confirmedBy}]` : "";
+  const gateNote = s.gate.confirmedBy ? ` [completed by ${s.gate.confirmedBy}]` : "";
   const skillsNote = s.skills.length > 0 ? ` [skills: ${s.skills.join(", ")}]` : "";
   const preview = s.notes.what ? ` — "${truncate(s.notes.what)}"` : "";
   const out = [
-    `${"  ".repeat(depth)}- ${STATUS_MARK[s.status]} ${s.id} — ${s.title} (${s.status})${gateNote}${skillsNote}${preview}`,
+    `${"  ".repeat(depth)}- ${STATUS_MARK[s.status]} ${s.id} — ${s.title} (${s.status})${startNote}${gateNote}${skillsNote}${preview}`,
   ];
   for (const c of g.steps) {
     if (c.parent === s.id) out.push(...stepTreeLines(g, c, depth + 1));
@@ -43,7 +43,7 @@ export function renderDigest(g: Graph, graphId?: string): string {
   const lines: string[] = [];
   lines.push(`# Graph: ${g.meta.project}${graphId ? ` / ${graphId}` : ""}`);
   lines.push(
-    `Updated: ${g.meta.updatedAt} | State: ${g.done ? "closed" : "open"} | Steps: ${doneCount} done, ${skippedCount} skipped of ${g.steps.length}`,
+    `Updated: ${g.meta.updatedAt} | State: ${g.done ? "closed" : "open"} | Gates: ${gateModesSummary(g)} | Steps: ${doneCount} done, ${skippedCount} skipped of ${g.steps.length}`,
   );
   lines.push("");
 
@@ -78,7 +78,7 @@ export function renderDigest(g: Graph, graphId?: string): string {
     lines.push("- MCP servers: (none)");
   }
   lines.push(
-    `- Plan gate: ${g.planning.confirmedBy ? `confirmed by ${g.planning.confirmedBy} (${g.planning.confirmedAt})` : "NOT confirmed"}`,
+    `- Plan gate: ${g.planning.confirmedBy ? `confirmed by ${g.planning.confirmedBy} (${g.planning.confirmedAt})` : "NOT confirmed"} [mode: ${planGateMode(g)}]`,
   );
   lines.push("");
 

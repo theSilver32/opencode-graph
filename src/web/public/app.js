@@ -80,15 +80,30 @@ async function fetchJson(url) {
 
 async function loadProjects() { state.projects = (await fetchJson("/api/projects")).projects; }
 
-function keyFor(p) { return p.graphId ? `${p.project}/${p.graphId}` : p.project; }
+// Key includes the project path so two projects with the same folder name stay distinct.
+function keyFor(p) { return `${p.project}/${p.graphId}/${encodeURIComponent(p.path)}`; }
 function keyParts(key) {
   const i = key.indexOf("/");
-  return i >= 0 ? [key.slice(0, i), key.slice(i + 1)] : [key];
+  if (i < 0) return { name: key };
+  const j = key.indexOf("/", i + 1);
+  if (j < 0) return { name: key.slice(0, i), graphId: key.slice(i + 1) };
+  return { name: key.slice(0, i), graphId: key.slice(i + 1, j), path: decodeURIComponent(key.slice(j + 1)) };
 }
-function apiPath(base, key) { return `${base}/${keyParts(key).map(encodeURIComponent).join("/")}`; }
+function apiPath(base, key) {
+  const p = keyParts(key);
+  const segs = [p.name, ...(p.graphId ? [p.graphId] : [])].map(encodeURIComponent).join("/");
+  return `${base}/${segs}${p.path ? `?path=${encodeURIComponent(p.path)}` : ""}`;
+}
+function gateModesSummary(g) {
+  const gm = g.gateModes ?? {};
+  const base = `plan=${gm.plan ?? "auto"}, steps=${gm.steps ?? "auto"}`;
+  const ov = Object.entries(gm.overrides ?? {});
+  return ov.length ? `${base} (overrides: ${ov.map(([id, mode]) => `${id}=${mode}`).join(", ")})` : base;
+}
+function stepMode(g, id) { return (g.gateModes?.overrides ?? {})[id] ?? g.gateModes?.steps ?? "auto"; }
 
 async function loadProject(key) {
-  const data = await fetchJson(`/api/project/${keyParts(key).map(encodeURIComponent).join("/")}`);
+  const data = await fetchJson(apiPath("/api/project", key));
   state.graph = data.graph;
   state.nextAction = data.nextAction;
 }
@@ -97,14 +112,22 @@ async function loadProject(key) {
 function renderProjects() {
   const sel = $("#project-select");
   sel.innerHTML = "";
-  const groups = new Map(); // project -> entries (one per graph)
+  const pathsByName = new Map();
   for (const p of state.projects) {
-    if (!groups.has(p.project)) groups.set(p.project, []);
-    groups.get(p.project).push(p);
+    if (!pathsByName.has(p.project)) pathsByName.set(p.project, new Set());
+    pathsByName.get(p.project).add(p.path);
   }
-  for (const [proj, entries] of groups) {
+  const groups = new Map(); // project+path -> entries (one per graph)
+  for (const p of state.projects) {
+    const groupKey = `${p.project}\u0000${p.path}`;
+    if (!groups.has(groupKey)) groups.set(groupKey, []);
+    groups.get(groupKey).push(p);
+  }
+  for (const entries of groups.values()) {
+    const proj = entries[0].project;
+    const duplicateName = (pathsByName.get(proj)?.size ?? 1) > 1;
     const og = document.createElement("optgroup");
-    og.label = proj;
+    og.label = duplicateName ? `${proj} — ${entries[0].path}` : proj;
     for (const p of entries) {
       const o = document.createElement("option");
       o.value = keyFor(p);
@@ -224,7 +247,8 @@ function renderDiagram(g) {
   const sig = JSON.stringify({
     u: g.meta.updatedAt,
     d: !!g.done,
-    s: g.steps.map((s) => [s.id, s.status, s.title, !!s.gate.confirmedBy, s.parent ?? ""]),
+    gm: g.gateModes ?? {},
+    s: g.steps.map((s) => [s.id, s.status, s.title, s.gate.confirmedBy, s.startGate?.confirmedBy ?? null, s.parent ?? ""]),
   });
   if (state.lastSig === sig && $("#diagram-world").dataset.built) return;
   state.lastSig = sig;
@@ -272,9 +296,10 @@ function renderDiagram(g) {
       const st = STATUS[s.status] || { icon: "alert", label: s.status };
       el.className = `dnode s-${s.status}`;
       el.dataset.id = s.id;
+      const gateTitle = `Mode: ${esc(stepMode(g, s.id))} · Start: ${s.startGate?.confirmedBy ? `${esc(s.startGate.confirmedBy)} (${fmtDate(s.startGate.confirmedAt)})` : "not started"} · Completed: ${s.gate.confirmedBy ? `${esc(s.gate.confirmedBy)} (${fmtDate(s.gate.confirmedAt)})` : "not completed"}`;
       const gate = s.gate.confirmedBy
-        ? `<span class="gate ok" title="Confirmed by ${esc(s.gate.confirmedBy)} on ${fmtDate(s.gate.confirmedAt)}">${ic("check")}</span>`
-        : `<span class="gate lock" title="Gate not confirmed by the user">${ic("lock")}</span>`;
+        ? `<span class="gate ok" title="${gateTitle}">${ic("check")}</span>`
+        : `<span class="gate lock" title="${gateTitle}">${ic("lock")}</span>`;
       el.innerHTML = `
         <div class="drow">
           <span class="status">${ic(st.icon)}</span>
@@ -329,6 +354,7 @@ function renderNodeDrawer() {
     body = `
       <dl class="kv">
         <dt>State</dt><dd>${done ? "closed" : "open"}${hist.length ? ` · reopened ${hist.length}x` : ""}</dd>
+        <dt>Gates</dt><dd>${esc(gateModesSummary(g))}</dd>
         <dt>Steps</dt><dd>${g.steps.filter((s) => s.status === "done").length} done, ${g.steps.filter((s) => s.status === "skipped").length} skipped of ${g.steps.length}</dd>
         <dt>Created</dt><dd>${fmtDate(g.meta.createdAt)}</dd>
         <dt>Updated</dt><dd>${fmtDate(g.meta.updatedAt)}</dd>
@@ -358,7 +384,7 @@ function renderNodeDrawer() {
       : "";
     body = `${notes}
       ${kidsHtml}
-      <p class="meta muted">${s.parent ? `Parent: ${esc(s.parent)} · ` : ""}State: ${esc(st.label)} · Gate: ${s.gate.confirmedBy ? `confirmed by ${esc(s.gate.confirmedBy)}` : "not confirmed"} · Updated: ${fmtDate(s.updatedAt)}</p>`;
+      <p class="meta muted">${s.parent ? `Parent: ${esc(s.parent)} · ` : ""}State: ${esc(st.label)} · Mode: ${esc(stepMode(g, s.id))} · Start: ${s.startGate?.confirmedBy ? `confirmed by ${esc(s.startGate.confirmedBy)}` : "not started"} · Completed: ${s.gate.confirmedBy ? `confirmed by ${esc(s.gate.confirmedBy)}` : "not completed"} · Updated: ${fmtDate(s.updatedAt)}</p>`;
   }
 
   const el = document.createElement("div");

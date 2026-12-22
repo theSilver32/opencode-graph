@@ -43,8 +43,8 @@ expectReject("unsupported version", (g) => {
 expectReject("non-ISO timestamp", (g) => {
   g.meta.updatedAt = "yesterday";
 });
-expectReject("gate confirmed by 'agent'", (g) => {
-  g.steps[0].gate.confirmedBy = "agent";
+expectReject("gate confirmed by invalid actor 'model'", (g) => {
+  g.steps[0].gate.confirmedBy = "model";
 });
 
 if (process.exitCode === 1) {

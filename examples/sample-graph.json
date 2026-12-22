@@ -15,30 +15,39 @@
     "confirmedBy": "user",
     "confirmedAt": "2026-11-22T10:05:00.000Z"
   },
+  "gateModes": {
+    "plan": "blocking",
+    "steps": "auto",
+    "overrides": { "s2": "blocking" }
+  },
   "steps": [
     {
       "id": "s1",
       "title": "Data schema for the report",
       "status": "done",
-      "gate": { "confirmedBy": "user", "confirmedAt": "2026-11-22T11:00:00.000Z" },
+      "startGate": { "confirmedBy": "agent", "confirmedAt": "2026-11-22T10:10:00.000Z" },
+      "gate": { "confirmedBy": "agent", "confirmedAt": "2026-11-22T11:00:00.000Z" },
       "notes": {
         "what": "Defined the Report and Summary types",
         "why": "basis for the endpoint",
         "complications": ""
       },
+      "skills": [],
       "createdAt": "2026-11-22T10:10:00.000Z",
       "updatedAt": "2026-11-22T11:00:00.000Z"
     },
     {
       "id": "s2",
       "title": "GET /api/report endpoint",
-      "status": "proposed",
+      "status": "active",
+      "startGate": { "confirmedBy": "agent", "confirmedAt": "2026-11-22T11:05:00.000Z" },
       "gate": { "confirmedBy": null, "confirmedAt": null },
       "notes": {
         "what": "Implemented the endpoint with pagination",
         "why": "main requirement",
         "complications": ""
       },
+      "skills": [],
       "createdAt": "2026-11-22T11:05:00.000Z",
       "updatedAt": "2026-11-22T12:30:00.000Z"
     },
@@ -48,6 +57,7 @@
       "status": "pending",
       "gate": { "confirmedBy": null, "confirmedAt": null },
       "notes": { "what": "", "why": "", "complications": "" },
+      "skills": [],
       "createdAt": "2026-11-22T11:05:00.000Z",
       "updatedAt": "2026-11-22T11:05:00.000Z"
     }

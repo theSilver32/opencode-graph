@@ -1,4 +1,5 @@
 import type { Graph } from "./schema.js";
+import { gateModesSummary, planGateMode, stepGateMode } from "./workflow.js";
 
 /**
  * Full reconstruction of the classic planning.md from the graph. Generated only
@@ -45,8 +46,9 @@ export function renderPlanningMd(g: Graph, graphId?: string): string {
   } else {
     lines.push("- **MCP servers:** (none)");
   }
+  lines.push(`- **Gate modes:** ${gateModesSummary(g)}`);
   lines.push(
-    `- **Plan gate:** ${g.planning.confirmedBy ? `confirmed by ${g.planning.confirmedBy} (${g.planning.confirmedAt})` : "(not confirmed)"}`,
+    `- **Plan gate:** ${g.planning.confirmedBy ? `confirmed by ${g.planning.confirmedBy} (${g.planning.confirmedAt})` : "(not confirmed)"} [mode: ${planGateMode(g)}]`,
   );
   lines.push("");
 
@@ -64,7 +66,10 @@ export function renderPlanningMd(g: Graph, graphId?: string): string {
     if (s.notes.complications) lines.push(`- **Complications:** ${s.notes.complications}`);
     if (!s.notes.what && !s.notes.why && !s.notes.complications) lines.push("- *(no notes)*");
     lines.push(
-      `- **Gate:** ${s.gate.confirmedBy ? `confirmed by ${s.gate.confirmedBy} (${s.gate.confirmedAt})` : "(not confirmed)"}`,
+      `- **Start gate:** ${s.startGate?.confirmedBy ? `confirmed by ${s.startGate.confirmedBy} (${s.startGate.confirmedAt})` : "(not started)"}`,
+    );
+    lines.push(
+      `- **Completion gate:** ${s.gate.confirmedBy ? `confirmed by ${s.gate.confirmedBy} (${s.gate.confirmedAt})` : "(not completed)"} [mode: ${stepGateMode(g, s.id)}]`,
     );
     lines.push("");
   }

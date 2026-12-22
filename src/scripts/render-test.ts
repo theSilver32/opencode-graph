@@ -30,11 +30,13 @@ console.log("──────────── DIGEST (demo-app) ────
 console.log(digest);
 console.log("────────────────────────────────────────────");
 
-check("digest: next action present", digest.includes("(ask_confirmation)"));
-check("digest: proposed step highlighted", digest.includes("[?] s2"));
+check("digest: next action present", digest.includes("(work)"));
+check("digest: active step highlighted", digest.includes("[*] s2"));
 check("digest: planning with MCP servers used", digest.includes("- context7"));
 check("digest: decisions present", digest.includes("d1"));
-check("digest: plan gate confirmed", digest.includes("confirmed by user"));
+check("digest: plan gate confirmed by user", digest.includes("confirmed by user") && digest.includes("[mode: blocking]"));
+check("digest: gate modes summary with override", digest.includes("Gates: plan=blocking, steps=auto (overrides: s2=blocking)"));
+check("digest: start gate shown", digest.includes("[start: agent]"));
 const digestLines = digest.trimEnd().split("\n").length;
 check(`digest: compact (${digestLines} lines < 80)`, digestLines < 80);
 
@@ -47,17 +49,17 @@ check("planning.md: Planning section", md.includes("## Planning"));
 check("planning.md: Execution section", md.includes("## Execution"));
 check("planning.md: Done section", md.includes("## Done"));
 check("planning.md: Completed tasks section", md.includes("## Completed tasks"));
-check("planning.md: step with state and notes", md.includes("### s2 — GET /api/report endpoint `proposed`"));
+check("planning.md: gate modes with override", md.includes("**Gate modes:** plan=blocking, steps=auto (overrides: s2=blocking)"));
+check("planning.md: step with state and notes", md.includes("### s2 — GET /api/report endpoint `active`"));
+check("planning.md: completion gate mode", md.includes("[mode: blocking]"));
 
 // --- Case 2: closed graph (full flow in memory) ---------------------------
 
 const closed = createEmptyGraph("closed-projects");
 wf.setPlanning(closed, { purpose: "Trivial test task", approach: "a single step" });
-wf.addStep(closed, "The only step");
 wf.confirmPlan(closed);
-wf.transition(closed, "s1", "active");
-wf.transition(closed, "s1", "proposed", { what: "Done", why: "test" });
-wf.confirmStep(closed, "s1");
+wf.addStep(closed, "The only step");
+wf.completeStep(closed, "s1", { what: "Done", why: "test" });
 wf.closeProject(closed, "All done", "Verified by hand");
 
 const closedDigest = renderDigest(closed);
@@ -68,6 +70,7 @@ console.log("──────────────────────�
 check("closed digest: Done section present", closedDigest.includes("## Done"));
 check("closed digest: next action closed", closedDigest.includes("(closed)"));
 check("closed digest: archive populated", closedDigest.includes("## Completed tasks"));
+check("closed digest: auto gates recorded by agent", closedDigest.includes("confirmed by agent") && closedDigest.includes("Gates: plan=auto, steps=auto"));
 
 if (failures > 0) {
   console.error(`render-test FAILED (${failures} failures)`);
